@@ -19,8 +19,9 @@
 //! Includes heat-colored CPU/GPU core tiles ([`draw_core_tile`]), compact status
 //! pills ([`draw_pill`]), multi-series anti-aliased time-series area graphs with
 //! interactive hover crosshairs ([`draw_time_series_graph`]), horizontal storage
-//! capacity bars ([`draw_storage_bar`]), and inline trend sparklines
-//! ([`draw_mini_sparkline`]).
+//! capacity bars ([`draw_storage_bar`]), inline trend sparklines
+//! ([`draw_mini_sparkline`]), and cumulative multi-layer stacked area charts
+//! ([`draw_stacked_area_graph`]).
 
 use egui::{
     Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
@@ -33,6 +34,18 @@ use super::theme::{
 };
 
 /// Draws a single graphical core tile with heat-based color fill and crisp numeric percentage.
+///
+/// Renders a dark rounded well, an ambient utilization tint, a bottom-up rising bar
+/// with a bright top meniscus line, a hover-responsive border, top corner labels,
+/// centered percentage readout, and a caller-provided hover tooltip.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `size`: Exact tile dimensions `(width, height)` in logical points.
+/// - `label`: Short top-left core identifier (e.g., `"C0"`, `"G3"`).
+/// - `pct`: Core utilization percentage in `0.0..=100.0` (clamped).
+/// - `sub_label`: Optional top-right cluster/type badge (e.g., `"P"`, `"E"`, `"GPU"`).
+/// - `tooltip`: Closure invoked to populate the hover popup when the pointer is over the tile.
 pub fn draw_core_tile(
     ui: &mut Ui,
     size: Vec2,
@@ -41,6 +54,7 @@ pub fn draw_core_tile(
     sub_label: Option<&str>,
     tooltip: impl FnOnce(&mut Ui),
 ) {
+    // Allocate a fixed hover-sensitive box and obtain a clipped painter for this tile.
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
 
@@ -122,11 +136,19 @@ pub fn draw_core_tile(
         TEXT_PRIMARY,
     );
 
+    // Attach caller-defined diagnostic breakdown tooltip on pointer hover.
     response.on_hover_ui(tooltip);
 }
 
 /// Draws a small rounded metric pill with a colored status dot.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `dot_color`: Fill color of the `3.3` pt radius indicator dot.
+/// - `label`: Muted descriptive key shown before the value.
+/// - `value`: Bold monospace metric value shown on the right of the pill.
 pub fn draw_pill(ui: &mut Ui, dot_color: Color32, label: &str, value: &str) {
+    // Framed dark well container housing indicator dot, muted label, and monospace value.
     let frame = egui::Frame::NONE
         .fill(WELL_BG)
         .stroke(Stroke::new(1.0_f32, CARD_BORDER))
@@ -157,11 +179,11 @@ pub fn draw_pill(ui: &mut Ui, dot_color: Color32, label: &str, value: &str) {
 
 /// Descriptor for a single plotted data series inside [`draw_time_series_graph`].
 pub struct GraphSeries<'a> {
-    /// Series legend/tooltip label.
+    /// Series legend and hover-tooltip label.
     pub name: &'a str,
-    /// Ordered numeric data points (oldest to newest).
+    /// Ordered numeric data points (oldest to newest) in the chart's Y-axis units.
     pub values: &'a [f32],
-    /// Primary stroke and highlight dot color.
+    /// Primary polyline stroke, area tint, and endpoint highlight dot color.
     pub color: Color32,
     /// Top alpha opacity (`0..=255`) for the vertical gradient area fill (`0` disables fill).
     pub fill_alpha: u8,
@@ -170,6 +192,17 @@ pub struct GraphSeries<'a> {
 }
 
 /// Draws a smooth, anti-aliased multi-series time-series area graph with gridlines and hover readout.
+///
+/// Each series is right-aligned along the X-axis so incoming samples grow cleanly from
+/// the right edge, painted with a two-triangle-per-segment vertical gradient mesh under
+/// its polyline, a glowing live endpoint dot, and an interactive hover crosshair tooltip.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region; expands to fill `ui.available_width()`.
+/// - `height`: Total widget height in logical points (including axis padding).
+/// - `max_y`: Upper Y-axis scale ceiling in the series' native units (clamped to `>= 0.001`).
+/// - `y_formatter`: Callback converting a Y-axis value into a human-readable tick/tooltip string.
+/// - `series`: Ordered slice of [`GraphSeries`] drawn back-to-front on the shared axes.
 pub fn draw_time_series_graph(
     ui: &mut Ui,
     height: f32,
@@ -177,6 +210,7 @@ pub fn draw_time_series_graph(
     y_formatter: impl Fn(f32) -> String,
     series: &[GraphSeries<'_>],
 ) {
+    // Allocate full-width canvas and paint recessed plot container frame.
     let desired = Vec2::new(ui.available_width(), height);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
@@ -185,6 +219,7 @@ pub fn draw_time_series_graph(
     painter.rect_filled(rect, corner, WELL_BG);
     painter.rect_stroke(rect, corner, Stroke::new(1.0_f32, CARD_BORDER), StrokeKind::Inside);
 
+    // Reserve left margin for right-aligned Y-axis tick labels and narrow margins elsewhere.
     let left_pad = 68.0;
     let right_pad = 12.0;
     let top_pad = 12.0;
@@ -200,7 +235,7 @@ pub fn draw_time_series_graph(
 
     let safe_max_y = max_y.max(0.001);
 
-    // Horizontal grid lines (0%, 25%, 50%, 75%, 100% of max_y)
+    // Horizontal grid lines (0%, 25%, 50%, 75%, 100% of max_y) and Y-axis labels.
     let ticks = 4usize;
     for i in 0..=ticks {
         let frac = i as f32 / ticks as f32;
@@ -227,7 +262,7 @@ pub fn draw_time_series_graph(
         .unwrap_or(0)
         .max(2);
 
-    // Draw each series with vertical gradient area mesh + crisp polyline
+    // Draw each series with a vertical gradient area mesh, crisp polyline, and endpoint glow.
     for s in series {
         if s.values.is_empty() {
             continue;
@@ -243,7 +278,7 @@ pub fn draw_time_series_graph(
             points.push(Pos2::new(x, y));
         }
 
-        // Translucent gradient area fill under curve
+        // Translucent gradient area fill under curve built as an indexed quad strip mesh.
         if points.len() >= 2 && s.fill_alpha > 0 {
             let mut mesh = Mesh::default();
             let top_color = with_alpha(s.color, s.fill_alpha);
@@ -274,6 +309,7 @@ pub fn draw_time_series_graph(
             painter.add(Shape::mesh(mesh));
         }
 
+        // Anti-aliased polyline along the upper series curve.
         if points.len() >= 2 {
             painter.add(Shape::line(
                 points.clone(),
@@ -288,7 +324,7 @@ pub fn draw_time_series_graph(
         }
     }
 
-    // Hover vertical guide and values tooltip
+    // Interactive hover vertical crosshair, sample highlight dots, and pointer-tracked tooltip.
     if let Some(hover_pos) = response.hover_pos() {
         if plot.contains(hover_pos) {
             let t = ((hover_pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
@@ -340,6 +376,16 @@ pub fn draw_time_series_graph(
 }
 
 /// Draws a sleek horizontal storage capacity bar with usage color, numeric percentage, and hover details.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `name`: Human-readable volume display name (e.g., `"Macintosh HD"`).
+/// - `mount_point`: Filesystem mount path shown in the hover tooltip (e.g., `"/"`).
+/// - `fs_type`: Filesystem type string (e.g., `"apfs"`), rendered uppercase as a badge.
+/// - `used_pct`: Occupied volume percentage in `0.0..=100.0`.
+/// - `used_label`: Pre-formatted used capacity string (e.g., `"240.5 GB"`).
+/// - `free_label`: Pre-formatted available capacity string (e.g., `"759.5 GB"`).
+/// - `total_label`: Pre-formatted total capacity string (e.g., `"1.0 TB"`).
 pub fn draw_storage_bar(
     ui: &mut Ui,
     name: &str,
@@ -353,6 +399,8 @@ pub fn draw_storage_bar(
     let color = usage_color(used_pct);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
+
+        // Top metadata row: volume name + filesystem badge on left, usage figures on right.
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(name)
@@ -382,6 +430,7 @@ pub fn draw_storage_bar(
             });
         });
 
+        // Horizontal progress track and proportional heat-colored fill bar.
         let bar_h = 12.0;
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::hover());
@@ -399,6 +448,7 @@ pub fn draw_storage_bar(
             painter.rect_filled(fill_rect, CornerRadius::same(5), color);
         }
 
+        // Hover tooltip detailing mount point, filesystem, and capacity breakdown.
         response.on_hover_ui(|ui| {
             ui.label(egui::RichText::new(name).strong().color(TEXT_PRIMARY));
             ui.separator();
@@ -412,7 +462,17 @@ pub fn draw_storage_bar(
 }
 
 /// Draws a compact inline sparkline for header trend glanceability.
+///
+/// Plots `values` normalized against a fixed `0..=100%` vertical scale inside a
+/// framed recessed well.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `size`: Exact sparkline dimensions `(width, height)` in logical points.
+/// - `values`: Chronological percentage samples in `0.0..=100.0` (oldest to newest).
+/// - `color`: Polyline stroke color.
 pub fn draw_mini_sparkline(ui: &mut Ui, size: Vec2, values: &[f32], color: Color32) {
+    // Paint compact dark well backdrop and border.
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
     let corner = CornerRadius::same(5);
@@ -423,6 +483,7 @@ pub fn draw_mini_sparkline(ui: &mut Ui, size: Vec2, values: &[f32], color: Color
         return;
     }
 
+    // Project normalized percentage samples into the inset inner rectangle and stroke the curve.
     let inner = rect.shrink2(Vec2::new(3.0, 3.0));
     let n = values.len();
     let mut pts = Vec::with_capacity(n);
@@ -436,11 +497,11 @@ pub fn draw_mini_sparkline(ui: &mut Ui, size: Vec2, values: &[f32], color: Color
     painter.add(Shape::line(pts, Stroke::new(1.4_f32, color)));
 }
 
-/// Descriptor for one layer inside [`draw_stacked_area_graph`].
+/// Descriptor for one cumulative band inside [`draw_stacked_area_graph`].
 pub struct StackedSeries<'a> {
-    /// Display label for tooltips (e.g. `"WindowServer (417)"` or `"Other (980)"`).
+    /// Display label for tooltips (e.g., `"WindowServer (417)"` or `"Other (980)"`).
     pub name: &'a str,
-    /// Per-tick non-negative values (oldest to newest), aligned across all layers.
+    /// Per-tick non-negative values (oldest to newest) in the chart's Y-axis units, aligned across all layers.
     pub values: &'a [f32],
     /// Band fill and top-edge highlight color.
     pub color: Color32,
@@ -448,6 +509,17 @@ pub struct StackedSeries<'a> {
 
 /// Draws a rolling multi-process stacked area chart where each series is stacked
 /// cumulatively on top of the previous series so total height equals total usage.
+///
+/// Renders horizontal gridlines, per-layer vertical-gradient triangle strip meshes
+/// stacked bottom-to-top, crisp top-edge curves, and an interactive hover crosshair
+/// tooltip listing each contributor's value and percentage share.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region; expands to fill `ui.available_width()`.
+/// - `height`: Total widget height in logical points (including axis padding).
+/// - `max_y`: Upper Y-axis scale ceiling in the layers' native units (clamped to `>= 0.001`).
+/// - `y_formatter`: Callback converting a Y-axis value into a human-readable tick/tooltip string.
+/// - `layers`: Ordered slice of [`StackedSeries`] accumulated bottom-to-top.
 pub fn draw_stacked_area_graph(
     ui: &mut Ui,
     height: f32,
@@ -455,6 +527,7 @@ pub fn draw_stacked_area_graph(
     y_formatter: impl Fn(f32) -> String,
     layers: &[StackedSeries<'_>],
 ) {
+    // Allocate canvas and draw recessed well border.
     let desired = Vec2::new(ui.available_width(), height);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
@@ -478,7 +551,7 @@ pub fn draw_stacked_area_graph(
 
     let safe_max_y = max_y.max(0.001);
 
-    // Horizontal grid lines (0%, 25%, 50%, 75%, 100% of max_y)
+    // Horizontal grid lines (0%, 25%, 50%, 75%, 100% of max_y) and Y-axis tick labels.
     let ticks = 4usize;
     for i in 0..=ticks {
         let frac = i as f32 / ticks as f32;
@@ -497,6 +570,7 @@ pub fn draw_stacked_area_graph(
         );
     }
 
+    // Show empty-state caption until at least one sample has been recorded.
     let n = layers.iter().map(|l| l.values.len()).max().unwrap_or(0);
     if n == 0 || layers.is_empty() {
         painter.text(
@@ -509,6 +583,7 @@ pub fn draw_stacked_area_graph(
         return;
     }
 
+    // Precompute right-aligned X coordinates shared across all stacked layers.
     let slots = n.max(2);
     let mut cumulative = vec![0.0f32; n];
     // Keep top curve positions per layer for endpoint markers and hover circles.
@@ -519,6 +594,7 @@ pub fn draw_stacked_area_graph(
         xs.push(plot.left() + (slot as f32 / (slots - 1) as f32) * plot.width());
     }
 
+    // Accumulate each layer on top of the previous baseline and build its filled band mesh.
     for layer in layers {
         let mut bot_pts = Vec::with_capacity(n);
         let mut top_pts = Vec::with_capacity(n);
@@ -537,6 +613,7 @@ pub fn draw_stacked_area_graph(
             top_ys.push(y_top);
         }
 
+        // Indexed quad-strip mesh between bot_pts and top_pts plus crisp upper boundary line.
         if n >= 2 {
             let mut mesh = Mesh::default();
             let top_col = with_alpha(layer.color, 132);

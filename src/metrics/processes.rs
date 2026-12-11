@@ -34,130 +34,239 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// Maximum length in bytes of the BSD short process command name (`p_comm`), excluding NUL.
 const MAXCOMLEN: usize = 16;
+/// `libproc` flavor constant selecting `struct proc_taskallinfo` in `proc_pidinfo`.
 const PROC_PIDTASKALLINFO: c_int = 2;
+/// `libproc` flavor constant selecting `struct rusage_info_v4` in `proc_pid_rusage`.
 const RUSAGE_INFO_V4: c_int = 4;
+/// Maximum executable path buffer capacity in bytes accepted by `proc_pidpath` (`4 * MAXPATHLEN`).
 const PROC_PIDPATHINFO_MAXSIZE: u32 = 4096;
 
+/// `pbi_flags` bitmask identifying a kernel or system-privileged process.
 const PROC_FLAG_SYSTEM: u32 = 0x0001;
+/// `pbi_flags` bitmask identifying a process currently traced by a debugger (`ptrace`).
 const PROC_FLAG_TRACED: u32 = 0x0002;
+/// `pbi_flags` bitmask identifying a 64-bit (`LP64`) process address space.
 const PROC_FLAG_LP64: u32 = 0x0010;
+/// `pbi_flags` bitmask indicating process-assertion CPU throttling is active.
 const PROC_FLAG_PA_THROTTLE: u32 = 0x0800;
+/// `pbi_flags` bitmask indicating process-assertion suspension is active.
 const PROC_FLAG_PA_SUSP: u32 = 0x1000;
 
-/// Matches `<mach/mach_time.h>` `mach_timebase_info_data_t`.
+/// Matches `<mach/mach_time.h>` `mach_timebase_info_data_t` for converting Mach ticks to nanoseconds.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct MachTimebaseInfo {
+    /// Timebase conversion numerator (nanoseconds per tick ratio).
     numer: u32,
+    /// Timebase conversion denominator (nanoseconds per tick ratio).
     denom: u32,
 }
 
-/// Matches `<sys/proc_info.h>` `struct proc_bsdinfo`.
+/// Matches `<sys/proc_info.h>` `struct proc_bsdinfo` returned by `proc_pidinfo`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ProcBsdInfo {
+    /// BSD process attribute bitmask (`PROC_FLAG_*`).
     pbi_flags: u32,
+    /// BSD process lifecycle status code (`SIDL`, `SRUN`, `SSLEEP`, `SSTOP`, `SZOMB`).
     pbi_status: u32,
+    /// Exit status code when terminated.
     pbi_xstatus: u32,
+    /// Process ID.
     pbi_pid: u32,
+    /// Parent Process ID.
     pbi_ppid: u32,
+    /// Effective User ID.
     pbi_uid: u32,
+    /// Effective Group ID.
     pbi_gid: u32,
+    /// Real User ID.
     pbi_ruid: u32,
+    /// Real Group ID.
     pbi_rgid: u32,
+    /// Saved set-user-ID.
     pbi_svuid: u32,
+    /// Saved set-group-ID.
     pbi_svgid: u32,
+    /// Reserved for future kernel use.
     rfu_1: u32,
+    /// Short NUL-terminated command name buffer (up to 16 bytes).
     pbi_comm: [c_char; MAXCOMLEN],
+    /// Extended NUL-terminated process name buffer (up to 32 bytes).
     pbi_name: [c_char; 2 * MAXCOMLEN],
+    /// Count of open file descriptor table slots.
     pbi_nfiles: u32,
+    /// Process Group ID.
     pbi_pgid: u32,
+    /// Job control counter for the process group.
     pbi_pjobc: u32,
+    /// Controlling terminal device number (`dev_t`).
     e_tdev: u32,
+    /// Controlling terminal foreground process group ID.
     e_tpgid: u32,
+    /// Unix scheduling nice value (`-20..=20`).
     pbi_nice: i32,
+    /// Process start timestamp whole seconds since Unix epoch.
     pbi_start_tvsec: u64,
+    /// Process start timestamp fractional microseconds (`0..1_000_000` us).
     pbi_start_tvusec: u64,
 }
 
-/// Matches `<sys/proc_info.h>` `struct proc_taskinfo`.
+/// Matches `<sys/proc_info.h>` `struct proc_taskinfo` containing Mach task resource counters.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct ProcTaskInfo {
+    /// Total virtual address space size in bytes.
     pti_virtual_size: u64,
+    /// Resident physical memory size (RSS) in bytes.
     pti_resident_size: u64,
+    /// Cumulative user-mode CPU time in Mach absolute time ticks.
     pti_total_user: u64,
+    /// Cumulative kernel/system-mode CPU time in Mach absolute time ticks.
     pti_total_system: u64,
+    /// Cumulative user-mode CPU time of currently live threads in Mach ticks.
     pti_threads_user: u64,
+    /// Cumulative kernel-mode CPU time of currently live threads in Mach ticks.
     pti_threads_system: u64,
+    /// Default Mach thread scheduling policy constant.
     pti_policy: i32,
+    /// Cumulative virtual memory page faults (count).
     pti_faults: i32,
+    /// Cumulative major pageins from backing storage (count).
     pti_pageins: i32,
+    /// Cumulative copy-on-write page faults (count).
     pti_cow_faults: i32,
+    /// Cumulative Mach IPC messages sent (count).
     pti_messages_sent: i32,
+    /// Cumulative Mach IPC messages received (count).
     pti_messages_received: i32,
+    /// Cumulative Mach trap/system calls executed (count).
     pti_syscalls_mach: i32,
+    /// Cumulative BSD/Unix system calls executed (count).
     pti_syscalls_unix: i32,
+    /// Cumulative thread context switches (count).
     pti_csw: i32,
+    /// Total number of Mach threads in the task (count).
     pti_threadnum: i32,
+    /// Number of currently running or runnable threads (count).
     pti_numrunning: i32,
+    /// Base Mach scheduling priority level.
     pti_priority: i32,
 }
 
-/// Matches `<sys/proc_info.h>` `struct proc_taskallinfo`.
+/// Matches `<sys/proc_info.h>` `struct proc_taskallinfo` combining BSD and Mach task metadata.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ProcTaskAllInfo {
+    /// BSD-level process identity, ownership, file count, and start time.
     pbsd: ProcBsdInfo,
+    /// Mach task-level memory, CPU tick, thread, and fault counters.
     ptinfo: ProcTaskInfo,
 }
 
-/// Matches `<sys/resource.h>` `struct rusage_info_v4`.
+/// Matches `<sys/resource.h>` `struct rusage_info_v4` returned by `proc_pid_rusage`.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct RusageInfoV4 {
+    /// 16-byte Mach-O executable UUID (`LC_UUID`).
     ri_uuid: [u8; 16],
+    /// Cumulative user CPU time in Mach absolute time ticks.
     ri_user_time: u64,
+    /// Cumulative system CPU time in Mach absolute time ticks.
     ri_system_time: u64,
+    /// Cumulative CPU package idle wakeups (count).
     ri_pkg_idle_wkups: u64,
+    /// Cumulative timer/interrupt wakeups (count).
     ri_interrupt_wkups: u64,
+    /// Cumulative major pageins from storage (count).
     ri_pageins: u64,
+    /// Non-pageable wired kernel memory attributed to this process in bytes.
     ri_wired_size: u64,
+    /// Resident memory size (RSS) in bytes.
     ri_resident_size: u64,
+    /// Physical memory footprint in bytes (Activity Monitor's Memory metric).
     ri_phys_footprint: u64,
+    /// Process start timestamp in Mach absolute time ticks.
     ri_proc_start_abstime: u64,
+    /// Process exit timestamp in Mach absolute time ticks (`0` while alive).
     ri_proc_exit_abstime: u64,
+    /// Cumulative user CPU time of reaped child processes in Mach ticks.
     ri_child_user_time: u64,
+    /// Cumulative system CPU time of reaped child processes in Mach ticks.
     ri_child_system_time: u64,
+    /// Cumulative package idle wakeups of reaped child processes (count).
     ri_child_pkg_idle_wkups: u64,
+    /// Cumulative interrupt wakeups of reaped child processes (count).
     ri_child_interrupt_wkups: u64,
+    /// Cumulative pageins of reaped child processes (count).
     ri_child_pageins: u64,
+    /// Cumulative elapsed wall time of reaped child processes in Mach ticks.
     ri_child_elapsed_abstime: u64,
+    /// Cumulative bytes read from storage by this process (bytes).
     ri_diskio_bytesread: u64,
+    /// Cumulative bytes written to storage by this process (bytes).
     ri_diskio_byteswritten: u64,
+    /// CPU time spent in QoS Default threads in Mach ticks.
     ri_cpu_time_qos_default: u64,
+    /// CPU time spent in QoS Maintenance threads in Mach ticks.
     ri_cpu_time_qos_maintenance: u64,
+    /// CPU time spent in QoS Background threads in Mach ticks.
     ri_cpu_time_qos_background: u64,
+    /// CPU time spent in QoS Utility threads in Mach ticks.
     ri_cpu_time_qos_utility: u64,
+    /// CPU time spent in QoS Legacy threads in Mach ticks.
     ri_cpu_time_qos_legacy: u64,
+    /// CPU time spent in QoS User Initiated threads in Mach ticks.
     ri_cpu_time_qos_user_initiated: u64,
+    /// CPU time spent in QoS User Interactive threads in Mach ticks.
     ri_cpu_time_qos_user_interactive: u64,
+    /// System CPU time billed to this process for work performed on its behalf (Mach ticks).
     ri_billed_system_time: u64,
+    /// System CPU time serviced by this process on behalf of other processes (Mach ticks).
     ri_serviced_system_time: u64,
+    /// Logical bytes written (including cached/unflushed writes) in bytes.
     ri_logical_writes: u64,
+    /// Lifetime peak physical memory footprint in bytes.
     ri_lifetime_max_phys_footprint: u64,
+    /// Cumulative retired CPU instructions (count).
     ri_instructions: u64,
+    /// Cumulative CPU clock cycles executed (count).
     ri_cycles: u64,
+    /// Cumulative energy billed to this process in nanojoules (nJ).
     ri_billed_energy: u64,
+    /// Cumulative energy serviced by this process for others in nanojoules (nJ).
     ri_serviced_energy: u64,
+    /// Peak physical memory footprint within the current accounting interval in bytes.
     ri_interval_max_phys_footprint: u64,
+    /// Cumulative time threads spent runnable on runqueues in Mach ticks.
     ri_runnable_time: u64,
 }
 
+// Native Darwin Mach timebase and libproc FFI bindings for per-process task, path, and rusage inspection.
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    /// Queries the host's Mach absolute time tick-to-nanosecond conversion fraction.
+    ///
+    /// # Parameters
+    /// * `info` - Output pointer to a `MachTimebaseInfo` struct populated with `numer`/`denom`.
+    ///
+    /// # Returns
+    /// `KERN_SUCCESS` (`0`) on success, or a non-zero Mach `kern_return_t` error code.
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
+
+    /// Queries structured BSD/Mach per-process telemetry from the Darwin kernel via `libproc`.
+    ///
+    /// # Parameters
+    /// * `pid` - Target process ID.
+    /// * `flavor` - Info flavor selector (e.g. `PROC_PIDTASKALLINFO`).
+    /// * `arg` - Flavor-specific secondary argument (`0` for `PROC_PIDTASKALLINFO`).
+    /// * `buffer` - Output buffer receiving the kernel structure.
+    /// * `buffersize` - Size of `buffer` in bytes.
+    ///
+    /// # Returns
+    /// Number of bytes written into `buffer` on success, or `<= 0` on error or permission denial.
     fn proc_pidinfo(
         pid: c_int,
         flavor: c_int,
@@ -165,7 +274,27 @@ unsafe extern "C" {
         buffer: *mut c_void,
         buffersize: c_int,
     ) -> c_int;
+
+    /// Resolves the canonical filesystem path of a running process's executable binary.
+    ///
+    /// # Parameters
+    /// * `pid` - Target process ID.
+    /// * `buffer` - Output byte buffer receiving the UTF-8 path.
+    /// * `buffersize` - Capacity of `buffer` in bytes (should be `PROC_PIDPATHINFO_MAXSIZE`).
+    ///
+    /// # Returns
+    /// Length of the written path in bytes on success, or `<= 0` if unavailable or denied.
     fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+
+    /// Queries extended resource usage (physical memory footprint, disk I/O, wakeups) for a PID.
+    ///
+    /// # Parameters
+    /// * `pid` - Target process ID.
+    /// * `flavor` - Resource usage version selector (e.g. `RUSAGE_INFO_V4`).
+    /// * `buffer` - Output pointer to the version-matched `rusage_info_v*` structure.
+    ///
+    /// # Returns
+    /// `0` on success, or `-1` on error (e.g. `EPERM` for root-owned tasks when unprivileged).
     fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
 }
 
@@ -188,6 +317,9 @@ pub enum ProcessState {
 
 impl ProcessState {
     /// Returns a compact column display label for this state.
+    ///
+    /// # Returns
+    /// Static human-readable state name (e.g. `"Running"`, `"Sleeping"`).
     pub fn label(self) -> &'static str {
         match self {
             ProcessState::Running => "Running",
@@ -211,6 +343,9 @@ pub enum SortDirection {
 
 impl SortDirection {
     /// Returns the opposite sort direction.
+    ///
+    /// # Returns
+    /// [`SortDirection::Descending`] when called on [`SortDirection::Ascending`], and vice versa.
     pub fn toggle(self) -> Self {
         match self {
             SortDirection::Ascending => SortDirection::Descending,
@@ -219,6 +354,9 @@ impl SortDirection {
     }
 
     /// Returns a compact ASCII direction indicator (`"^"` or `"v"`).
+    ///
+    /// # Returns
+    /// `"^"` for ascending or `"v"` for descending.
     pub fn indicator(self) -> &'static str {
         match self {
             SortDirection::Ascending => "^",
@@ -227,6 +365,9 @@ impl SortDirection {
     }
 
     /// Returns a short display label (`"Asc"` or `"Desc"`).
+    ///
+    /// # Returns
+    /// `"Asc"` for ascending or `"Desc"` for descending.
     pub fn label(self) -> &'static str {
         match self {
             SortDirection::Ascending => "Asc",
@@ -264,6 +405,9 @@ pub enum ProcessSortKey {
 
 impl ProcessSortKey {
     /// Returns a human-readable label for sort controls.
+    ///
+    /// # Returns
+    /// Static UI column header string corresponding to this sort key.
     pub fn label(self) -> &'static str {
         match self {
             ProcessSortKey::Name => "Name",
@@ -281,6 +425,10 @@ impl ProcessSortKey {
     }
 
     /// Returns the natural initial sort direction when first selecting this column.
+    ///
+    /// # Returns
+    /// [`SortDirection::Ascending`] for text/ID columns and [`SortDirection::Descending`] for
+    /// quantitative resource columns.
     pub fn default_direction(self) -> SortDirection {
         match self {
             ProcessSortKey::Name
@@ -379,6 +527,9 @@ pub struct ProcessInfo {
 
 impl ProcessInfo {
     /// Computes process age in seconds from [`ProcessInfo::start_time_secs`].
+    ///
+    /// # Returns
+    /// Elapsed wall-clock seconds since process start, or `0` if the start timestamp is unset.
     pub fn age_secs(&self) -> u64 {
         if self.start_time_secs == 0 {
             return 0;
@@ -397,16 +548,17 @@ pub struct ProcessNode {
     pub info: ProcessInfo,
     /// Direct child processes spawned by (or parented to) this process.
     pub children: Vec<ProcessNode>,
-    /// Total number of descendant processes beneath this node.
+    /// Total count of descendant processes beneath this node.
     pub descendant_count: usize,
     /// Combined CPU percentage of this process plus all descendants.
     pub subtree_cpu_pct: f32,
-    /// Combined memory bytes of this process plus all descendants.
+    /// Combined memory footprint in bytes of this process plus all descendants.
     pub subtree_memory_bytes: u64,
 }
 
 impl ProcessNode {
-    /// Recomputes `descendant_count`, `subtree_cpu_pct`, and `subtree_memory_bytes` recursively.
+    /// Recomputes `descendant_count`, `subtree_cpu_pct`, and `subtree_memory_bytes` recursively
+    /// bottom-up across this node and all of its descendants.
     fn recompute_rollups(&mut self) {
         let mut desc = 0usize;
         let mut cpu = self.info.cpu_pct;
@@ -423,6 +575,11 @@ impl ProcessNode {
     }
 
     /// Recursively sorts child nodes by `sort_key` and `direction` (optionally using subtree rollups).
+    ///
+    /// # Parameters
+    /// * `sort_key` - Column/metric used to compare sibling nodes.
+    /// * `direction` - Ascending or descending ordering direction.
+    /// * `use_subtree` - When `true`, compares subtree CPU and memory rollups instead of self-only values.
     pub fn sort_children(
         &mut self,
         sort_key: ProcessSortKey,
@@ -437,6 +594,12 @@ impl ProcessNode {
     }
 
     /// Returns `true` if this process or any descendant matches `needle_lower`.
+    ///
+    /// # Parameters
+    /// * `needle_lower` - Pre-lowercased filter query; an empty string matches every node.
+    ///
+    /// # Returns
+    /// `true` if this node or any node in its subtree satisfies the query, otherwise `false`.
     pub fn matches_filter(&self, needle_lower: &str) -> bool {
         if needle_lower.is_empty() {
             return true;
@@ -448,6 +611,12 @@ impl ProcessNode {
     }
 
     /// Returns `true` if this process's name, PID, user, or executable path matches `needle_lower`.
+    ///
+    /// # Parameters
+    /// * `needle_lower` - Pre-lowercased substring query; an empty string matches unconditionally.
+    ///
+    /// # Returns
+    /// `true` if any searchable field of this process contains `needle_lower`, otherwise `false`.
     pub fn self_matches_filter(&self, needle_lower: &str) -> bool {
         if needle_lower.is_empty() {
             return true;
@@ -467,6 +636,12 @@ impl ProcessNode {
     }
 
     /// Looks up a [`ProcessNode`] by `pid` anywhere within this subtree.
+    ///
+    /// # Parameters
+    /// * `pid` - Target Process ID to search for.
+    ///
+    /// # Returns
+    /// Reference to the matching [`ProcessNode`], or `None` if absent from this subtree.
     pub fn find_by_pid(&self, pid: i32) -> Option<&ProcessNode> {
         if self.info.pid == pid {
             return Some(self);
@@ -497,6 +672,12 @@ pub enum ProcessChartMetric {
 
 impl ProcessChartMetric {
     /// Maps a table [`ProcessSortKey`] to a corresponding chart resource metric when applicable.
+    ///
+    /// # Parameters
+    /// * `key` - Table sort key selected by the user.
+    ///
+    /// # Returns
+    /// Corresponding [`ProcessChartMetric`] for numeric resource columns, or `None` for non-chartable columns.
     pub fn from_sort_key(key: ProcessSortKey) -> Option<Self> {
         match key {
             ProcessSortKey::Cpu => Some(Self::Cpu),
@@ -509,6 +690,9 @@ impl ProcessChartMetric {
     }
 
     /// Returns a human-readable title for the chart header.
+    ///
+    /// # Returns
+    /// Static chart title string describing this metric.
     pub fn title(self) -> &'static str {
         match self {
             Self::Cpu => "CPU Usage by Process",
@@ -519,7 +703,13 @@ impl ProcessChartMetric {
         }
     }
 
-    /// Formats a Y-axis / tooltip value for this metric.
+    /// Formats a Y-axis or tooltip value for this metric with appropriate units.
+    ///
+    /// # Parameters
+    /// * `val` - Metric value in native chart units (`%`, MiB, count, or MB/s).
+    ///
+    /// # Returns
+    /// Formatted display string scaled to the appropriate unit (`%`, `MB`/`GB`, count, `MB/s`/`GB/s`).
     pub fn format_value(self, val: f32) -> String {
         match self {
             Self::Cpu => {
@@ -564,7 +754,7 @@ pub struct ProcessHistoryEntry {
     pub memory_mib: f32,
     /// Thread count.
     pub threads: f32,
-    /// Open file descriptors.
+    /// Open file descriptor count.
     pub open_files: f32,
     /// Live disk throughput (read + write) in MB/s.
     pub disk_mbps: f32,
@@ -572,6 +762,12 @@ pub struct ProcessHistoryEntry {
 
 impl ProcessHistoryEntry {
     /// Extracts the scalar value corresponding to `metric`.
+    ///
+    /// # Parameters
+    /// * `metric` - Chart metric whose scalar sample should be read from this entry.
+    ///
+    /// # Returns
+    /// Scalar value in the unit associated with `metric`.
     pub fn value(&self, metric: ProcessChartMetric) -> f32 {
         match metric {
             ProcessChartMetric::Cpu => self.cpu_pct,
@@ -588,23 +784,37 @@ impl ProcessHistoryEntry {
 pub struct ProcessHistorySample {
     /// All processes observed in this sample tick.
     pub entries: Vec<ProcessHistoryEntry>,
+    /// System-wide Memory Used (in MiB) matching macOS Activity Monitor at this sample tick.
+    pub system_memory_used_mib: f32,
 }
 
 /// Aggregated stacked series ready for rendering in a stacked area chart.
 #[derive(Clone, Debug)]
 pub struct StackedProcessSeries {
-    /// Representative PID (for click-to-select), or `None` for the `"Other"` aggregate band.
+    /// Representative PID (for click-to-select), or `None` for aggregate/system bands.
     pub pid: Option<i32>,
-    /// Legend label (process name or `"Other (N)"`).
+    /// `true` when this band represents non-process kernel/wired/compressed/system memory.
+    pub is_system_band: bool,
+    /// Legend label (process name, `"Other (N)"`, or `"Kernel, Wired & System"`).
     pub label: String,
     /// Per-tick values aligned to the rolling history window.
     pub values: Vec<f32>,
-    /// Most recent sample value.
+    /// Most recent sample value in `metric` units.
     pub latest: f32,
 }
 
 /// Builds Top-`max_named` individual process series plus an `"Other"` aggregate band
-/// from a rolling [`ProcessHistorySample`] ring buffer for the chosen `metric`.
+/// (and a `"Kernel, Wired & System"` reconciliation band for memory) from a rolling
+/// [`ProcessHistorySample`] ring buffer for the chosen `metric`.
+///
+/// # Parameters
+/// * `history` - Rolling window of per-tick [`ProcessHistorySample`] snapshots.
+/// * `metric` - Resource metric to extract and stack across the window.
+/// * `max_named` - Maximum number of top individual process series to keep ungrouped.
+///
+/// # Returns
+/// Ordered vector of [`StackedProcessSeries`] ready for stacked area rendering, or empty when
+/// `history` has no samples.
 pub fn build_stacked_process_series(
     history: &VecDeque<ProcessHistorySample>,
     metric: ProcessChartMetric,
@@ -636,6 +846,7 @@ pub fn build_stacked_process_series(
         }
     }
 
+    // Rank PIDs by descending composite score, then latest value, then ascending PID for determinism.
     let mut ranked: Vec<(i32, String, f64, f64)> = scores
         .into_iter()
         .map(|(pid, (name, score, latest))| (pid, name, score, latest))
@@ -657,6 +868,7 @@ pub fn build_stacked_process_series(
         .map(|(idx, (pid, _))| (*pid, idx))
         .collect();
 
+    // Bucket every tick's samples into either a named top-N series or the aggregated "Other" band.
     let mut named_series: Vec<Vec<f32>> = vec![vec![0.0; n]; top.len()];
     let mut other_values: Vec<f32> = vec![0.0; n];
     let mut other_pids: HashSet<i32> = HashSet::new();
@@ -676,11 +888,12 @@ pub fn build_stacked_process_series(
         }
     }
 
-    let mut result = Vec::with_capacity(top.len() + 1);
+    let mut result = Vec::with_capacity(top.len() + 2);
     for ((pid, name), vals) in top.into_iter().zip(named_series.into_iter()) {
         let latest = vals.last().copied().unwrap_or(0.0);
         result.push(StackedProcessSeries {
             pid: Some(pid),
+            is_system_band: false,
             label: format!("{name} ({pid})"),
             values: vals,
             latest,
@@ -692,10 +905,37 @@ pub fn build_stacked_process_series(
         let latest = other_values.last().copied().unwrap_or(0.0);
         result.push(StackedProcessSeries {
             pid: None,
+            is_system_band: false,
             label: format!("Other ({})", other_pids.len()),
             values: other_values,
             latest,
         });
+    }
+
+    // For Memory, reconcile the per-process sum against macOS Activity Monitor's total
+    // Memory Used by stacking the unattributed kernel, wired, compressed, GPU/tag-storage
+    // remainder as a clearly labeled system band so the total matches System Monitor.
+    if metric == ProcessChartMetric::Memory {
+        let mut system_vals = vec![0.0f32; n];
+        for (tick_idx, sample) in history.iter().enumerate() {
+            if sample.system_memory_used_mib > 0.0 {
+                let measured_sum: f32 = result
+                    .iter()
+                    .map(|s| s.values.get(tick_idx).copied().unwrap_or(0.0))
+                    .sum();
+                system_vals[tick_idx] = (sample.system_memory_used_mib - measured_sum).max(0.0);
+            }
+        }
+        if system_vals.iter().any(|&v| v > 0.5) {
+            let latest = system_vals.last().copied().unwrap_or(0.0);
+            result.push(StackedProcessSeries {
+                pid: None,
+                is_system_band: true,
+                label: "Kernel, Wired & System".to_string(),
+                values: system_vals,
+                latest,
+            });
+        }
     }
 
     result
@@ -706,15 +946,15 @@ pub fn build_stacked_process_series(
 pub struct ProcessSnapshot {
     /// Top-level root process nodes (typically `kernel_task` PID 0 and/or `launchd` PID 1).
     pub roots: Vec<ProcessNode>,
-    /// Total number of enumerated processes across the system.
+    /// Total count of enumerated processes across the system.
     pub total_processes: usize,
-    /// Number of processes currently in the `Running` state.
+    /// Count of processes currently in the `Running` state.
     pub running_processes: usize,
     /// Aggregate thread count across all processes with readable task info.
     pub total_threads: u64,
-    /// Total processes owned by `root` (`uid == 0`).
+    /// Total count of processes owned by `root` (`uid == 0`).
     pub root_processes: usize,
-    /// Total processes owned by non-root users.
+    /// Total count of processes owned by non-root users.
     pub user_processes: usize,
     /// Sum of measured process CPU percentages.
     pub total_cpu_pct: f32,
@@ -724,6 +964,12 @@ pub struct ProcessSnapshot {
 
 impl ProcessSnapshot {
     /// Finds any process node in the forest by `pid`.
+    ///
+    /// # Parameters
+    /// * `pid` - Target Process ID to search across all root subtrees.
+    ///
+    /// # Returns
+    /// Reference to the matching [`ProcessNode`], or `None` if no process with `pid` exists.
     pub fn find_by_pid(&self, pid: i32) -> Option<&ProcessNode> {
         for root in &self.roots {
             if let Some(found) = root.find_by_pid(pid) {
@@ -734,6 +980,11 @@ impl ProcessSnapshot {
     }
 
     /// Sorts all root nodes and every child level according to `sort_key` and `direction`.
+    ///
+    /// # Parameters
+    /// * `sort_key` - Process attribute or resource metric to order by.
+    /// * `direction` - Ascending or descending sort direction.
+    /// * `use_subtree` - When `true`, sorts CPU and Memory columns using cumulative subtree totals.
     pub fn sort(
         &mut self,
         sort_key: ProcessSortKey,
@@ -748,6 +999,18 @@ impl ProcessSnapshot {
     }
 }
 
+/// Compares two sibling [`ProcessNode`] entries using the active sort key, direction, and rollup mode,
+/// breaking ties deterministically by ascending PID.
+///
+/// # Parameters
+/// * `a` - Left-hand [`ProcessNode`] to compare.
+/// * `b` - Right-hand [`ProcessNode`] to compare.
+/// * `sort_key` - Column/metric used for primary ordering.
+/// * `direction` - Ascending or descending direction applied to the primary comparison.
+/// * `use_subtree` - When `true`, compares subtree CPU and memory rollups instead of self-only metrics.
+///
+/// # Returns
+/// Total [`std::cmp::Ordering`] between `a` and `b`.
 fn compare_process_nodes(
     a: &ProcessNode,
     b: &ProcessNode,
@@ -806,32 +1069,53 @@ fn compare_process_nodes(
     directed.then_with(|| a.info.pid.cmp(&b.info.pid))
 }
 
+/// Previous sample's cumulative CPU and disk I/O counters for a single PID.
 #[derive(Clone, Copy)]
 struct PrevProcCounters {
+    /// Cumulative user + system CPU time observed on the prior tick (nanoseconds).
     cpu_ns: u64,
+    /// Cumulative storage bytes read observed on the prior tick (bytes).
     disk_read: u64,
+    /// Cumulative storage bytes written observed on the prior tick (bytes).
     disk_write: u64,
 }
 
 /// Stateful collector tracking per-PID CPU and Disk I/O counter deltas across samples.
 pub struct ProcessCollector {
+    /// Host Mach timebase conversion numerator (nanoseconds per tick ratio).
     timebase_numer: u64,
+    /// Host Mach timebase conversion denominator (nanoseconds per tick ratio).
     timebase_denom: u64,
+    /// Memoized mapping from POSIX numeric UID to resolved username string.
     uid_cache: HashMap<u32, String>,
+    /// Previous sample's cumulative CPU and storage I/O counters indexed by PID.
     prev_counters: HashMap<i32, PrevProcCounters>,
+    /// Monotonic timestamp of the prior sample used to compute elapsed delta seconds.
     prev_time: Instant,
+    /// Whether `/bin/ps` fallback enrichment succeeded on prior ticks (disabled on failure).
     ps_available: bool,
+    /// Rolling ring buffer of per-tick [`ProcessHistorySample`] frames for stacked charts.
     history: VecDeque<ProcessHistorySample>,
+    /// Maximum number of frames retained in `history` (sample count).
     max_history: usize,
 }
 
 impl ProcessCollector {
     /// Creates a new [`ProcessCollector`] calibrated to the host's Mach timebase.
+    ///
+    /// # Returns
+    /// Initialized [`ProcessCollector`] retaining `DEFAULT_HISTORY_LEN` rolling history ticks.
     pub fn new() -> Self {
         Self::with_history(super::DEFAULT_HISTORY_LEN)
     }
 
     /// Creates a new [`ProcessCollector`] retaining up to `max_history` rolling samples.
+    ///
+    /// # Parameters
+    /// * `max_history` - Maximum number of [`ProcessHistorySample`] frames kept in the rolling buffer.
+    ///
+    /// # Returns
+    /// Initialized [`ProcessCollector`] with queried Mach timebase scaling factors.
     pub fn with_history(max_history: usize) -> Self {
         let (numer, denom) = query_timebase();
         Self {
@@ -848,11 +1132,29 @@ impl ProcessCollector {
 
     /// Samples every system process, computes live CPU % and disk I/O rates, and
     /// builds the parent-child dependency forest.
+    ///
+    /// # Returns
+    /// Point-in-time [`ProcessSnapshot`] without system memory reconciliation (`system_memory_used_bytes = 0`).
+    #[allow(dead_code)]
     pub fn sample(&mut self) -> ProcessSnapshot {
+        self.sample_with_memory_used(0)
+    }
+
+    /// Samples every system process and records `system_memory_used_bytes` (from
+    /// [`crate::metrics::memory::MemorySnapshot::used_bytes`]) so the stacked
+    /// memory chart reconciles to macOS Activity Monitor's total Memory Used.
+    ///
+    /// # Parameters
+    /// * `system_memory_used_bytes` - System-wide memory used in bytes for Activity Monitor chart reconciliation.
+    ///
+    /// # Returns
+    /// Fresh [`ProcessSnapshot`] containing the assembled process forest, system totals, and updated history.
+    pub fn sample_with_memory_used(&mut self, system_memory_used_bytes: u64) -> ProcessSnapshot {
         let now = Instant::now();
         let dt_secs = now.duration_since(self.prev_time).as_secs_f64();
         let dt_ns = dt_secs * 1_000_000_000.0;
 
+        // Enumerate all visible kernel/system/user processes via sysctl KERN_PROC_ALL.
         let raw_procs = enumerate_kinfo_procs();
 
         // Optional enrichment map from `/bin/ps` for root-owned processes that deny libproc.
@@ -1024,6 +1326,7 @@ impl ProcessCollector {
         self.prev_counters = next_counters;
         self.prev_time = now;
 
+        // Record non-zero per-process metrics into the rolling history ring buffer for charts.
         let mut history_entries = Vec::with_capacity(by_pid.len());
         for info in by_pid.values() {
             let disk_mbps = ((info.disk_read_bps + info.disk_write_bps) / 1_000_000.0) as f32;
@@ -1050,8 +1353,10 @@ impl ProcessCollector {
         }
         self.history.push_back(ProcessHistorySample {
             entries: history_entries,
+            system_memory_used_mib: (system_memory_used_bytes as f64 / (1024.0 * 1024.0)) as f32,
         });
 
+        // Assemble the parent-child process dependency forest with subtree resource rollups.
         let total_processes = by_pid.len();
         let roots = build_process_forest(by_pid);
 
@@ -1067,10 +1372,24 @@ impl ProcessCollector {
         }
     }
 
+    /// Converts Mach absolute time ticks into nanoseconds using the host's `mach_timebase_info` ratio.
+    ///
+    /// # Parameters
+    /// * `ticks` - Elapsed or cumulative duration in Mach absolute time ticks.
+    ///
+    /// # Returns
+    /// Equivalent duration in nanoseconds (`u64`), computed with intermediate `u128` precision to avoid overflow.
     fn ticks_to_ns(&self, ticks: u64) -> u64 {
         ((ticks as u128 * self.timebase_numer as u128) / self.timebase_denom.max(1) as u128) as u64
     }
 
+    /// Resolves a numeric POSIX UID to a username via `libc::getpwuid`, caching results for reuse.
+    ///
+    /// # Parameters
+    /// * `uid` - Effective numeric user ID to look up.
+    ///
+    /// # Returns
+    /// Username string (falling back to `"root"` for UID `0` or decimal UID string if unresolved).
     fn resolve_username(&mut self, uid: u32) -> String {
         if let Some(cached) = self.uid_cache.get(&uid) {
             return cached.clone();
@@ -1092,7 +1411,15 @@ impl ProcessCollector {
     }
 }
 
+/// Converts a flat PID-indexed process map into a parent-child forest with computed subtree rollups.
+///
+/// # Parameters
+/// * `by_pid` - Owned map of all sampled [`ProcessInfo`] records keyed by PID.
+///
+/// # Returns
+/// Vector of top-level root [`ProcessNode`] trees with descendant counts and CPU/memory rollups populated.
 fn build_process_forest(mut by_pid: HashMap<i32, ProcessInfo>) -> Vec<ProcessNode> {
+    // Partition processes into top-level roots (PID 0, self-parented, or missing parent) and child lists.
     let all_pids: HashSet<i32> = by_pid.keys().copied().collect();
     let mut children_map: HashMap<i32, Vec<i32>> = HashMap::new();
     let mut root_pids: Vec<i32> = Vec::new();
@@ -1108,6 +1435,7 @@ fn build_process_forest(mut by_pid: HashMap<i32, ProcessInfo>) -> Vec<ProcessNod
         }
     }
 
+    // Recursively build each root tree in deterministic PID order and compute bottom-up rollups.
     root_pids.sort_unstable();
     let mut visited = HashSet::new();
     let mut roots = Vec::with_capacity(root_pids.len());
@@ -1134,6 +1462,16 @@ fn build_process_forest(mut by_pid: HashMap<i32, ProcessInfo>) -> Vec<ProcessNod
     roots
 }
 
+/// Recursively constructs a [`ProcessNode`] and its descendants from `by_pid` and `children_map`.
+///
+/// # Parameters
+/// * `pid` - PID of the node to construct.
+/// * `by_pid` - Remaining unattached [`ProcessInfo`] records; entries are moved out as they attach.
+/// * `children_map` - Adjacency list mapping each parent PID to its direct child PIDs.
+/// * `visited` - Set of PIDs already visited to guard against cyclic parent references.
+///
+/// # Returns
+/// Constructed [`ProcessNode`] subtree, or `None` if `pid` was already visited or absent.
 fn build_node_recursive(
     pid: i32,
     by_pid: &mut HashMap<i32, ProcessInfo>,
@@ -1161,39 +1499,69 @@ fn build_node_recursive(
     })
 }
 
+/// Decoded subset of BSD kernel `struct kinfo_proc` fields extracted from `KERN_PROC_ALL`.
 struct RawKinfoProc {
+    /// Process ID (`p_pid`).
     pid: i32,
+    /// Parent Process ID (`e_ppid`).
     ppid: i32,
+    /// Process Group ID (`e_pgid`).
     pgid: i32,
+    /// Effective User ID (`e_ucred.cr_uid`).
     uid: u32,
+    /// Short command name (`p_comm`) or `"pid-<pid>"` fallback if empty.
     name: String,
+    /// Lifecycle state decoded from BSD `p_stat`.
     state: ProcessState,
+    /// Kernel scheduling priority (`p_priority`).
     priority: i32,
+    /// Unix scheduling nice value (`p_nice`, `-20..=20`).
     nice: i32,
+    /// Process start timestamp in whole seconds since Unix epoch (`p_starttime.tv_sec`).
     start_time_secs: u64,
 }
 
-/// Matches macOS 64-bit `struct kinfo_proc` size (648 bytes on arm64/x86_64) and verified field offsets.
+/// Matches macOS 64-bit `struct kinfo_proc` size (648 bytes on arm64/x86_64).
 const KINFO_PROC_SIZE: usize = 648;
+/// Byte offset of `kp_proc.p_un.__p_starttime.tv_sec` (`i64`) within `struct kinfo_proc`.
 const OFF_P_STARTTIME_SEC: usize = 0;
+/// Byte offset of `kp_proc.p_stat` (`u8`) within `struct kinfo_proc`.
 const OFF_P_STAT: usize = 36;
+/// Byte offset of `kp_proc.p_pid` (`i32`) within `struct kinfo_proc`.
 const OFF_P_PID: usize = 40;
+/// Byte offset of `kp_proc.p_priority` (`u8`) within `struct kinfo_proc`.
 const OFF_P_PRIORITY: usize = 240;
+/// Byte offset of `kp_proc.p_nice` (`i8`) within `struct kinfo_proc`.
 const OFF_P_NICE: usize = 242;
+/// Byte offset of `kp_proc.p_comm` (`[c_char; MAXCOMLEN + 1]`) within `struct kinfo_proc`.
 const OFF_P_COMM: usize = 243;
+/// Byte offset of `kp_eproc.e_ucred.cr_uid` (`u32`) within `struct kinfo_proc`.
 const OFF_E_UID: usize = 420;
+/// Byte offset of `kp_eproc.e_ppid` (`i32`) within `struct kinfo_proc`.
 const OFF_E_PPID: usize = 560;
+/// Byte offset of `kp_eproc.e_pgid` (`i32`) within `struct kinfo_proc`.
 const OFF_E_PGID: usize = 564;
 
+/// 8-byte aligned raw byte buffer matching the exact 648-byte ABI footprint of 64-bit `struct kinfo_proc`.
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
-struct KinfoProcRaw([u8; KINFO_PROC_SIZE]);
+struct KinfoProcRaw(
+    /// Unparsed raw bytes of a single kernel `struct kinfo_proc` record (648 bytes).
+    [u8; KINFO_PROC_SIZE],
+);
 
+/// Enumerates all system processes via `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_ALL)` and decodes
+/// verified fixed offsets from each 648-byte `struct kinfo_proc` record.
+///
+/// # Returns
+/// Vector of decoded `RawKinfoProc` entries for every active process visible to the kernel, or an
+/// empty vector if the `sysctl` query fails.
 #[cfg(target_os = "macos")]
 fn enumerate_kinfo_procs() -> Vec<RawKinfoProc> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
     let mut size: libc::size_t = 0;
 
+    // Pass 1: query the required byte buffer size with a null output pointer.
     let res = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
@@ -1213,6 +1581,7 @@ fn enumerate_kinfo_procs() -> Vec<RawKinfoProc> {
     let mut buf: Vec<KinfoProcRaw> = vec![KinfoProcRaw([0u8; KINFO_PROC_SIZE]); count_cap];
     let mut buf_bytes = count_cap * KINFO_PROC_SIZE;
 
+    // Pass 2: fetch the packed array of `struct kinfo_proc` records from the kernel.
     let res = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
@@ -1227,6 +1596,7 @@ fn enumerate_kinfo_procs() -> Vec<RawKinfoProc> {
         return Vec::new();
     }
 
+    // Decode each 648-byte kernel record using verified 64-bit Darwin struct offsets.
     let actual_count = (buf_bytes / KINFO_PROC_SIZE).min(count_cap);
     let mut out = Vec::with_capacity(actual_count);
 
@@ -1279,11 +1649,19 @@ fn enumerate_kinfo_procs() -> Vec<RawKinfoProc> {
     out
 }
 
+/// Non-macOS stub for `enumerate_kinfo_procs`.
+///
+/// # Returns
+/// Empty vector because BSD `KERN_PROC_ALL` is macOS-specific.
 #[cfg(not(target_os = "macos"))]
 fn enumerate_kinfo_procs() -> Vec<RawKinfoProc> {
     Vec::new()
 }
 
+/// Queries the host Mach timebase `(numer, denom)` ratio via `mach_timebase_info`.
+///
+/// # Returns
+/// Tuple `(numer, denom)` for converting Mach ticks to nanoseconds, defaulting to `(1, 1)` on error.
 #[cfg(target_os = "macos")]
 fn query_timebase() -> (u64, u64) {
     let mut tb = MachTimebaseInfo::default();
@@ -1295,11 +1673,22 @@ fn query_timebase() -> (u64, u64) {
     }
 }
 
+/// Non-macOS stub for `query_timebase`.
+///
+/// # Returns
+/// Identity timebase ratio `(1, 1)`.
 #[cfg(not(target_os = "macos"))]
 fn query_timebase() -> (u64, u64) {
     (1, 1)
 }
 
+/// Queries `PROC_PIDTASKALLINFO` for a single process via `libproc`'s `proc_pidinfo`.
+///
+/// # Parameters
+/// * `pid` - Target process ID.
+///
+/// # Returns
+/// `Some(ProcTaskAllInfo)` when the kernel wrote the full struct, or `None` on failure or `EPERM`.
 #[cfg(target_os = "macos")]
 fn query_proc_taskallinfo(pid: i32) -> Option<ProcTaskAllInfo> {
     let mut info: ProcTaskAllInfo = unsafe { std::mem::zeroed() };
@@ -1316,11 +1705,25 @@ fn query_proc_taskallinfo(pid: i32) -> Option<ProcTaskAllInfo> {
     if ret == expected { Some(info) } else { None }
 }
 
+/// Non-macOS stub for `query_proc_taskallinfo`.
+///
+/// # Parameters
+/// * `_pid` - Unused target process ID.
+///
+/// # Returns
+/// Always `None` on non-macOS platforms.
 #[cfg(not(target_os = "macos"))]
 fn query_proc_taskallinfo(_pid: i32) -> Option<ProcTaskAllInfo> {
     None
 }
 
+/// Queries `RUSAGE_INFO_V4` for a single process via `libproc`'s `proc_pid_rusage`.
+///
+/// # Parameters
+/// * `pid` - Target process ID.
+///
+/// # Returns
+/// `Some(RusageInfoV4)` on success, or `None` when denied or unavailable.
 #[cfg(target_os = "macos")]
 fn query_proc_rusage_v4(pid: i32) -> Option<RusageInfoV4> {
     let mut ru = RusageInfoV4::default();
@@ -1334,11 +1737,25 @@ fn query_proc_rusage_v4(pid: i32) -> Option<RusageInfoV4> {
     if ret == 0 { Some(ru) } else { None }
 }
 
+/// Non-macOS stub for `query_proc_rusage_v4`.
+///
+/// # Parameters
+/// * `_pid` - Unused target process ID.
+///
+/// # Returns
+/// Always `None` on non-macOS platforms.
 #[cfg(not(target_os = "macos"))]
 fn query_proc_rusage_v4(_pid: i32) -> Option<RusageInfoV4> {
     None
 }
 
+/// Resolves the full executable binary path of a process via `libproc`'s `proc_pidpath`.
+///
+/// # Parameters
+/// * `pid` - Target process ID (non-positive PIDs return `None` immediately).
+///
+/// # Returns
+/// `Some(String)` containing the UTF-8 executable path, or `None` if inaccessible or empty.
 #[cfg(target_os = "macos")]
 fn query_proc_path(pid: i32) -> Option<String> {
     if pid <= 0 {
@@ -1361,20 +1778,37 @@ fn query_proc_path(pid: i32) -> Option<String> {
     }
 }
 
+/// Non-macOS stub for `query_proc_path`.
+///
+/// # Parameters
+/// * `_pid` - Unused target process ID.
+///
+/// # Returns
+/// Always `None` on non-macOS platforms.
 #[cfg(not(target_os = "macos"))]
 fn query_proc_path(_pid: i32) -> Option<String> {
     None
 }
 
+/// Fallback per-process metrics parsed from `/bin/ps` for root-owned tasks whose `libproc` queries fail.
 struct PsFallbackRow {
+    /// Live CPU utilization percentage reported by `ps` (`%cpu`).
     cpu_pct: f32,
+    /// Resident Set Size converted from KiB to bytes.
     rss_bytes: u64,
+    /// Virtual memory size converted from KiB to bytes.
     vsz_bytes: u64,
+    /// Parsed [`ProcessState`] derived from the leading `ps` state character, if recognized.
     state: Option<ProcessState>,
 }
 
 /// Optional fallback enrichment for privileged/root processes when `/bin/ps` is permitted.
+///
+/// # Returns
+/// `Some(HashMap<i32, PsFallbackRow>)` keyed by PID if `/bin/ps` exited cleanly, or `None` if
+/// launching `/bin/ps` failed or was blocked by sandbox restrictions.
 fn query_ps_fallback() -> Option<HashMap<i32, PsFallbackRow>> {
+    // Invoke `/bin/ps` with headerless custom columns for fast whitespace-delimited parsing.
     let output = Command::new("/bin/ps")
         .args(["-axo", "pid=,%cpu=,rss=,vsz=,state="])
         .output()
@@ -1418,6 +1852,13 @@ fn query_ps_fallback() -> Option<HashMap<i32, PsFallbackRow>> {
     Some(map)
 }
 
+/// Converts a fixed-size NUL-terminated `c_char` buffer into a lossy UTF-8 Rust `String`.
+///
+/// # Parameters
+/// * `buf` - Slice of C `char` elements terminating at the first NUL (`0`) byte or slice end.
+///
+/// # Returns
+/// Decoded owned `String` excluding any trailing NUL bytes.
 fn c_char_buf_to_string(buf: &[c_char]) -> String {
     let bytes: Vec<u8> = buf
         .iter()
@@ -1427,6 +1868,13 @@ fn c_char_buf_to_string(buf: &[c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Decodes a BSD `pbi_flags` bitmask into human-readable diagnostic flag badges.
+///
+/// # Parameters
+/// * `flags` - Raw `pbi_flags` bitmask from `struct proc_bsdinfo`.
+///
+/// # Returns
+/// Vector of static labels for every recognized active flag bit.
 fn decode_proc_flags(flags: u32) -> Vec<&'static str> {
     let mut out = Vec::new();
     if (flags & PROC_FLAG_LP64) != 0 {
@@ -1447,7 +1895,13 @@ fn decode_proc_flags(flags: u32) -> Vec<&'static str> {
     out
 }
 
-/// Formats cumulative CPU nanoseconds as `MM:SS.d` or `HH:MM:SS`.
+/// Formats cumulative CPU nanoseconds as `MM:SS.d` or `Xh MMm SSs`.
+///
+/// # Parameters
+/// * `ns` - Cumulative CPU execution time in nanoseconds.
+///
+/// # Returns
+/// Compact human-readable CPU duration string.
 pub fn format_cpu_time(ns: u64) -> String {
     let total_secs = ns / 1_000_000_000;
     let tenths = (ns % 1_000_000_000) / 100_000_000;
@@ -1465,6 +1919,7 @@ pub fn format_cpu_time(ns: u64) -> String {
 mod tests {
     use super::*;
 
+    /// Verifies live process enumeration, tree construction, and detailed `libproc` stats for the current test process.
     #[test]
     fn process_collector_builds_system_dependency_tree() {
         let mut collector = ProcessCollector::new();
@@ -1485,12 +1940,14 @@ mod tests {
         assert!(me.info.threads >= 1);
     }
 
+    /// Verifies sub-hour and multi-hour CPU nanosecond formatting.
     #[test]
     fn cpu_time_formatting() {
         assert_eq!(format_cpu_time(12_500_000_000), "00:12.5");
         assert_eq!(format_cpu_time(3_661_000_000_000), "1h 01m 01s");
     }
 
+    /// Verifies ascending/descending root sorting and [`SortDirection::toggle`].
     #[test]
     fn process_sort_supports_ascending_and_descending() {
         let mut collector = ProcessCollector::new();
@@ -1508,10 +1965,12 @@ mod tests {
         assert_eq!(SortDirection::Ascending.toggle(), SortDirection::Descending);
     }
 
+    /// Verifies top-N stacked series bucketing, `"Other"` rollup, and memory system-band reconciliation.
     #[test]
     fn builds_stacked_process_series_with_other_rollup() {
         let mut hist = VecDeque::new();
         hist.push_back(ProcessHistorySample {
+            system_memory_used_mib: 1500.0,
             entries: vec![
                 ProcessHistoryEntry {
                     pid: 10,
@@ -1549,5 +2008,13 @@ mod tests {
         assert_eq!(stacked[1].pid, Some(20));
         assert_eq!(stacked[2].pid, None); // Other (1)
         assert!((stacked[2].values[0] - 10.0).abs() < 0.01);
+
+        // Memory metric reconciles per-process sum (900 MiB) to system Memory Used (1500 MiB).
+        let mem_stacked = build_stacked_process_series(&hist, ProcessChartMetric::Memory, 2);
+        assert_eq!(mem_stacked.len(), 4);
+        assert!(mem_stacked[3].is_system_band);
+        assert!((mem_stacked[3].values[0] - 600.0).abs() < 0.01);
+        let mem_total: f32 = mem_stacked.iter().map(|s| s.values[0]).sum();
+        assert!((mem_total - 1500.0).abs() < 0.01);
     }
 }

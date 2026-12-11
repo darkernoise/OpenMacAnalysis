@@ -59,10 +59,15 @@ pub struct SysInfoViewState {
     pub selected_sys_node: Option<u64>,
     /// Currently selected node ID in the USB Devices inspector.
     pub selected_usb_node: Option<u64>,
+    /// Tracks whether initial tree expansion depths have been seeded for the current snapshot.
     initialized_defaults: bool,
 }
 
 impl Default for SysInfoViewState {
+    /// Creates an empty [`SysInfoViewState`] defaulted to the `IOService` plane.
+    ///
+    /// # Returns
+    /// A fresh [`SysInfoViewState`] with empty filters, selections, and expansion sets.
     fn default() -> Self {
         Self {
             plane: DevicePlaneView::IoService,
@@ -79,6 +84,14 @@ impl Default for SysInfoViewState {
 
 impl SysInfoViewState {
     /// Applies initial default tree expansion once a fresh [`SystemInfoSnapshot`] loads.
+    ///
+    /// Expands the top 2 levels of both System Devices planes and up to 6 levels of
+    /// the concise USB Devices hierarchy so the trees open populated without overwhelming
+    /// the scroll viewport.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable view state whose expansion sets are populated on first call.
+    /// - `info`: Newly collected [`SystemInfoSnapshot`] containing the device trees.
     pub fn ensure_default_expansion(&mut self, info: &SystemInfoSnapshot) {
         if self.initialized_defaults {
             return;
@@ -92,11 +105,20 @@ impl SysInfoViewState {
     }
 
     /// Marks expansion defaults to be re-applied after a manual registry refresh.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable view state whose `initialized_defaults` flag is reset.
     pub fn reset_for_refresh(&mut self) {
         self.initialized_defaults = false;
     }
 }
 
+/// Recursively inserts branch node registry IDs into `set` down to `max_depth` levels.
+///
+/// # Parameters
+/// - `node`: Current [`DeviceNode`] subtree root being traversed.
+/// - `max_depth`: Remaining recursion depth in tree levels (`0` stops recursion).
+/// - `set`: Mutable set of expanded IOKit registry entry IDs.
 fn expand_to_depth(node: &DeviceNode, max_depth: usize, set: &mut HashSet<u64>) {
     if max_depth == 0 {
         return;
@@ -113,7 +135,15 @@ fn expand_to_depth(node: &DeviceNode, max_depth: usize, set: &mut HashSet<u64>) 
 /// 1. System Information detail card
 /// 2. Full System Devices tree card
 /// 3. USB Devices tree card (underneath)
-/// Returns `true` if the user clicked the Refresh button.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `info`: Optional loaded [`SystemInfoSnapshot`]; renders a scanning spinner when `None`.
+/// - `loading`: `true` while an asynchronous IOKit rescan is in progress (disables refresh button).
+/// - `state`: Persistent [`SysInfoViewState`] holding filters, plane choice, expansions, and selections.
+///
+/// # Returns
+/// `true` if the user clicked the Refresh Trees button during this frame.
 pub fn render_sysinfo_tab(
     ui: &mut Ui,
     info: Option<&SystemInfoSnapshot>,
@@ -122,6 +152,7 @@ pub fn render_sysinfo_tab(
 ) -> bool {
     let mut refresh_requested = false;
 
+    // Show loading placeholder card until the first background IOKit scan finishes.
     let Some(info) = info else {
         card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -152,11 +183,21 @@ pub fn render_sysinfo_tab(
     refresh_requested
 }
 
+/// Renders the top hardware and OS summary card with quick pills, refresh action, and spec tables.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `info`: Loaded [`SystemInfoSnapshot`] providing hardware and OS details.
+/// - `loading`: `true` while a background scan is active.
+///
+/// # Returns
+/// `true` if the user clicked the Refresh Trees button.
 fn render_details_card(ui: &mut Ui, info: &SystemInfoSnapshot, loading: bool) -> bool {
     let d: &SystemDetails = &info.details;
     let mut refresh = false;
 
     card_frame().show(ui, |ui| {
+        // Header row: title, summary pills, and right-aligned Refresh Trees trigger.
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new("System Information")
@@ -246,6 +287,7 @@ fn render_details_card(ui: &mut Ui, info: &SystemInfoSnapshot, loading: bool) ->
             rows
         };
 
+        // Responsive 2-column layout above 760 pt width, stacking vertically on narrow viewports.
         let wide = ui.available_width() >= 760.0;
         if wide {
             ui.columns(2, |cols| {
@@ -262,6 +304,12 @@ fn render_details_card(ui: &mut Ui, info: &SystemInfoSnapshot, loading: bool) ->
     refresh
 }
 
+/// Renders a framed striped two-column key/value specification table inside a dark well.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `title`: Section heading displayed above the grid (also used to salt the grid ID).
+/// - `rows`: Ordered `(label, value)` specification entries to display.
 fn render_spec_table(ui: &mut Ui, title: &str, rows: &[(&str, String)]) {
     egui::Frame::NONE
         .fill(WELL_BG)
@@ -299,6 +347,13 @@ fn render_spec_table(ui: &mut Ui, title: &str, rows: &[(&str, String)]) {
         });
 }
 
+/// Renders the System Devices card with `IOService`/`IODeviceTree` plane switcher, filter,
+/// collapsible device tree, and side-by-side IOKit property inspector.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `info`: Loaded [`SystemInfoSnapshot`] containing both registry plane trees.
+/// - `state`: Mutable [`SysInfoViewState`] tracking plane, filter, expansion, and selection.
 fn render_system_devices_card(
     ui: &mut Ui,
     info: &SystemInfoSnapshot,
@@ -310,6 +365,7 @@ fn render_system_devices_card(
     };
 
     card_frame().show(ui, |ui| {
+        // Card toolbar: title, node count pill, plane switcher, and filter/expand/collapse controls.
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new("System Devices")
@@ -368,6 +424,7 @@ fn render_system_devices_card(
 
         ui.add_space(8.0);
 
+        // Split-pane tree (65%) + inspector (35%) when viewport >= 900 pt; stacked otherwise.
         let needle = state.sys_filter.trim().to_lowercase();
         let wide = ui.available_width() >= 900.0;
         let tree_height = 240.0;
@@ -427,6 +484,13 @@ fn render_system_devices_card(
     });
 }
 
+/// Renders the USB Devices hierarchy card with controller/node counts, search filter,
+/// expandable USB tree, and side-by-side IOKit USB property inspector.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `info`: Loaded [`SystemInfoSnapshot`] containing the USB device hierarchy.
+/// - `state`: Mutable [`SysInfoViewState`] tracking USB filter, expansion, and selection.
 fn render_usb_devices_card(
     ui: &mut Ui,
     info: &SystemInfoSnapshot,
@@ -435,6 +499,7 @@ fn render_usb_devices_card(
     let usb_root = &info.usb_devices;
 
     card_frame().show(ui, |ui| {
+        // Card toolbar: USB controller/node summary pills and filter/expand/collapse controls.
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new("USB Devices")
@@ -473,6 +538,7 @@ fn render_usb_devices_card(
 
         ui.add_space(8.0);
 
+        // Split-pane USB tree (65%) + inspector (35%) when viewport >= 900 pt; stacked otherwise.
         let needle = state.usb_filter.trim().to_lowercase();
         let wide = ui.available_width() >= 900.0;
         let tree_height = 195.0;
@@ -532,6 +598,17 @@ fn render_usb_devices_card(
     });
 }
 
+/// Renders a framed bidirectional scroll container hosting a collapsible [`DeviceNode`] tree.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `scroll_id`: Unique `egui` scroll-area ID salt.
+/// - `height`: Outer box height in logical points.
+/// - `root`: Root [`DeviceNode`] of the hierarchy to display.
+/// - `needle`: Lowercased search query string (empty string disables filtering).
+/// - `expanded`: Mutable set of currently expanded IOKit registry entry IDs.
+/// - `selected_id`: Mutable currently selected registry entry ID for the inspector pane.
+/// - `accent`: Accent color used for leaf markers and IOKit class tags.
 #[allow(clippy::too_many_arguments)]
 fn render_tree_box(
     ui: &mut Ui,
@@ -576,6 +653,19 @@ fn render_tree_box(
         });
 }
 
+/// Recursively renders one indented [`DeviceNode`] row and its visible children.
+///
+/// While a non-empty `needle` is active, prunes non-matching subtrees and automatically
+/// expands ancestors along matching paths while highlighting direct matches in emerald.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region inside the tree scroll area.
+/// - `node`: Device node to render on this row.
+/// - `depth`: Nesting depth from the root (`16.0` pt indentation per level).
+/// - `needle`: Lowercased search filter string.
+/// - `expanded`: Mutable set of user-expanded node registry IDs.
+/// - `selected_id`: Mutable currently selected node registry ID.
+/// - `accent`: Accent color applied to leaf dots and `IOClass` badges.
 fn render_tree_node(
     ui: &mut Ui,
     node: &DeviceNode,
@@ -604,6 +694,7 @@ fn render_tree_node(
     let is_selected = *selected_id == Some(node.id);
     let self_hit = filtering && node.self_matches_filter(needle);
 
+    // Indented row: disclosure chevron, selectable name, <IOClass> tag, descendant count, and subtitle.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         let indent = (depth as f32) * 16.0;
@@ -708,6 +799,13 @@ fn render_tree_node(
     }
 }
 
+/// Renders the side-by-side IOKit property inspector panel for the currently selected device node.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `scroll_id`: Unique `egui` scroll-area ID salt for the property list.
+/// - `height`: Outer inspector box height in logical points.
+/// - `selected`: Currently selected [`DeviceNode`], or `None` to display the empty-selection prompt.
 fn render_node_inspector(
     ui: &mut Ui,
     scroll_id: &str,
@@ -737,6 +835,7 @@ fn render_node_inspector(
                 return;
             };
 
+            // Inspector header: node display name, IOClass, hex registry ID, child count, and subtitle.
             ui.label(
                 egui::RichText::new(&node.name)
                     .size(12.5)
@@ -763,6 +862,7 @@ fn render_node_inspector(
             }
             ui.separator();
 
+            // Scrollable striped key/value grid of readable scalar IOKit registry properties.
             egui::ScrollArea::vertical()
                 .id_salt(scroll_id)
                 .max_height((height - 86.0).max(80.0))

@@ -17,10 +17,10 @@
 //! Main application shell, tab strip navigation, and System Usage dashboard view.
 //!
 //! Coordinates the top hardware header bar, refresh/pause sampling controls,
-//! the three-tab navigation strip (`System Usage`, `System Information`, and
-//! `Network`), asynchronous background scanning for IOKit device trees, and the
-//! primary graphical dashboard cards (CPU Cores, Graphics Cores, Memory Usage,
-//! and Disk Usage & I/O).
+//! the five-tab navigation strip (`System Usage`, `System Information`,
+//! `Network`, `Processes`, and `Tools`), asynchronous background scanning for
+//! IOKit device trees, automated screenshot capture, and the primary graphical
+//! dashboard cards (CPU Cores, Graphics Cores, Memory Usage, and Disk Usage & I/O).
 
 pub mod network_view;
 pub mod processes_view;
@@ -77,6 +77,13 @@ pub enum ToolSection {
 }
 
 impl ToolSection {
+    /// Returns the human-readable tab strip title for this section.
+    ///
+    /// # Parameters
+    /// - `self`: Top-level tab section variant.
+    ///
+    /// # Returns
+    /// Static display label rendered inside the navigation tab button.
     fn label(self) -> &'static str {
         match self {
             ToolSection::SystemUsage => "System Usage",
@@ -88,14 +95,25 @@ impl ToolSection {
     }
 }
 
+/// Configurable live telemetry polling cadence selectable from the header bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RefreshRate {
-    Fast,   // 500ms
-    Normal, // 1000ms
-    Slow,   // 2000ms
+    /// High-frequency sampling every `500` ms (`2` Hz).
+    Fast,
+    /// Default balanced sampling every `1000` ms (`1` Hz).
+    Normal,
+    /// Low-overhead sampling every `2000` ms (`0.5` Hz).
+    Slow,
 }
 
 impl RefreshRate {
+    /// Converts the selected refresh preset into a wall-clock sampling interval.
+    ///
+    /// # Parameters
+    /// - `self`: Refresh cadence preset.
+    ///
+    /// # Returns
+    /// [`Duration`] between successive telemetry samples.
     fn duration(self) -> Duration {
         match self {
             RefreshRate::Fast => Duration::from_millis(500),
@@ -104,6 +122,13 @@ impl RefreshRate {
         }
     }
 
+    /// Returns the compact interval label shown on the header selector buttons.
+    ///
+    /// # Parameters
+    /// - `self`: Refresh cadence preset.
+    ///
+    /// # Returns
+    /// Static human-readable duration string (e.g., `"0.5s"`, `"1s"`, `"2s"`).
     fn label(self) -> &'static str {
         match self {
             RefreshRate::Fast => "0.5s",
@@ -118,43 +143,77 @@ impl RefreshRate {
 pub struct LaunchConfig {
     /// When `true`, scrubs serial numbers, UUIDs, hostnames, IPs, MACs, SSIDs, and local usernames.
     pub redact: bool,
-    /// Optional output directory for automated redacted PNG screenshot capture of every tab.
+    /// Optional output directory path for automated redacted PNG screenshot capture of every tab.
     pub capture_dir: Option<PathBuf>,
 }
 
+/// State machine driving sequential off-screen PNG captures of every application tab.
 struct CaptureQueue {
+    /// Destination directory where captured PNG files are written.
     dir: PathBuf,
+    /// Ordered `(section, filename)` capture plan executed one tab at a time.
     steps: Vec<(ToolSection, &'static str)>,
+    /// Zero-based index into `steps` identifying the tab currently being captured.
     current_idx: usize,
+    /// Remaining frames to render before issuing a screenshot command so layouts settle.
     settle_frames: u8,
+    /// `true` after `ViewportCommand::Screenshot` has been dispatched while awaiting `Event::Screenshot`.
     awaiting_event: bool,
 }
 
 /// Root `eframe::App` state managing live telemetry sampling, tab navigation,
 /// and per-tab interactive view state.
 pub struct OpenMacApp {
+    /// Stateful telemetry collector maintaining rolling CPU, GPU, memory, disk, and network histories.
     engine: TelemetryEngine,
+    /// Most recent sampled system snapshot (redacted when `redact` is enabled).
     snapshot: SystemSnapshot,
+    /// Monotonic timestamp of the most recent telemetry sample.
     last_sample: Instant,
+    /// Active live sampling cadence preset.
     refresh_rate: RefreshRate,
+    /// When `true`, live telemetry polling is paused until resumed by the user.
     paused: bool,
+    /// When `true`, sensitive host and network identifiers are scrubbed across all tabs.
     redact: bool,
+    /// Currently visible top-level tab section.
     active_section: ToolSection,
+    /// Lazily populated hardware and IOKit device-tree snapshot for the System Information tab.
     sysinfo: Option<SystemInfoSnapshot>,
+    /// Receiver channel for an in-flight background `SystemInfoSnapshot::collect` thread.
     sysinfo_rx: Option<Receiver<SystemInfoSnapshot>>,
+    /// Persistent filter, expansion, and selection state for the System Information tab.
     sysinfo_state: SysInfoViewState,
+    /// Persistent filter state for the Network tab.
     network_state: NetworkViewState,
+    /// Stateful macOS process collector computing per-process deltas and rolling stacked histories.
     process_collector: ProcessCollector,
+    /// Most recent process tree snapshot for the Processes tab.
     process_snapshot: Option<ProcessSnapshot>,
+    /// Persistent sorting, filtering, expansion, and inspector state for the Processes tab.
     processes_state: ProcessesViewState,
+    /// Persistent sub-tool inputs, background jobs, and console buffers for the Tools tab.
     tools_state: ToolsViewState,
+    /// Active automated screenshot capture state machine when launched with `--capture-screenshots`.
     capture_queue: Option<CaptureQueue>,
+    /// Guard ensuring `apply_theme` is invoked once on the first `update` pass.
     theme_initialized: bool,
 }
 
 impl OpenMacApp {
     /// Initializes the telemetry engine, captures an initial snapshot, and sets
     /// the opening tab to [`ToolSection::SystemUsage`].
+    ///
+    /// When `cfg.capture_dir` is set, synchronously warms up rolling graphs with 24
+    /// real samples, pre-populates all five tabs (applying redaction if requested),
+    /// pauses live updates, and initializes the screenshot capture state machine.
+    ///
+    /// # Parameters
+    /// - `_cc`: `eframe` window and graphics creation context (unused).
+    /// - `cfg`: Launch-time redaction and optional automated screenshot configuration.
+    ///
+    /// # Returns
+    /// A fully initialized [`OpenMacApp`] ready for the `eframe` event loop.
     pub fn new(_cc: &eframe::CreationContext<'_>, cfg: LaunchConfig) -> Self {
         let mut engine = TelemetryEngine::new(DEFAULT_HISTORY_LEN);
         let mut process_collector = ProcessCollector::new();
@@ -166,14 +225,15 @@ impl OpenMacApp {
         let mut tools_state = ToolsViewState::default();
         let mut capture_queue = None;
 
+        // Automated screenshot capture mode: warm up histories and pre-populate all tabs.
         if let Some(dir) = cfg.capture_dir {
             let _ = std::fs::create_dir_all(&dir);
             // Warm up history graphs (including per-process stacked history) with real live samples.
-            let mut ps = process_collector.sample();
+            let mut ps = process_collector.sample_with_memory_used(snapshot.memory.used_bytes);
             for _ in 0..24 {
                 std::thread::sleep(Duration::from_millis(90));
                 snapshot = engine.sample();
-                ps = process_collector.sample();
+                ps = process_collector.sample_with_memory_used(snapshot.memory.used_bytes);
             }
             if cfg.redact {
                 redact_system_snapshot(&mut snapshot);
@@ -236,6 +296,14 @@ impl OpenMacApp {
         }
     }
 
+    /// Spawns a background worker thread to collect the IOKit device trees and system details.
+    ///
+    /// No-ops if a scan is already in flight (`self.sysinfo_rx.is_some()`). Requests an
+    /// immediate `egui` repaint upon completion so the UI picks up the new snapshot.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable application state receiving the channel handle in `sysinfo_rx`.
+    /// - `ctx`: Global `egui` context cloned into the worker thread to trigger a repaint.
     fn trigger_sysinfo_scan(&mut self, ctx: &egui::Context) {
         if self.sysinfo_rx.is_some() {
             return;
@@ -255,6 +323,10 @@ impl OpenMacApp {
         self.sysinfo_rx = Some(rx);
     }
 
+    /// Polls the background System Information channel without blocking the UI thread.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable application state updated with the finished snapshot if ready.
     fn poll_sysinfo(&mut self) {
         if let Some(rx) = &self.sysinfo_rx {
             match rx.try_recv() {
@@ -270,6 +342,14 @@ impl OpenMacApp {
         }
     }
 
+    /// Samples fresh system (and, when visible, process) telemetry if the refresh interval has elapsed.
+    ///
+    /// Schedules the next frame repaint via `ctx.request_repaint_after` so live graphs
+    /// continue updating smoothly without busy-spinning.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable application state holding the telemetry collectors and last sample timestamp.
+    /// - `ctx`: Global `egui` context used to schedule the next timed repaint.
     fn maybe_refresh(&mut self, ctx: &egui::Context) {
         if self.paused {
             return;
@@ -277,13 +357,17 @@ impl OpenMacApp {
         let interval = self.refresh_rate.duration();
         let elapsed = self.last_sample.elapsed();
         if elapsed >= interval {
+            // Collect next system telemetry tick and apply optional privacy redaction.
             let mut next = self.engine.sample();
             if self.redact {
                 redact_system_snapshot(&mut next);
             }
             self.snapshot = next;
+            // Only sample the full process table while the Processes tab is active to save CPU.
             if self.active_section == ToolSection::Processes {
-                let mut ps = self.process_collector.sample();
+                let mut ps = self
+                    .process_collector
+                    .sample_with_memory_used(self.snapshot.memory.used_bytes);
                 if self.redact {
                     redact_process_snapshot(&mut ps);
                 }
@@ -296,6 +380,12 @@ impl OpenMacApp {
         }
     }
 
+    /// Renders the top application header bar with brand title, hardware summary pill,
+    /// refresh rate selector, and Live/Paused toggle.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable application state read for hardware summary and updated by refresh/pause controls.
+    /// - `ui`: Target `egui` layout region inside the top panel.
     fn render_header(&mut self, ui: &mut Ui) {
         egui::Frame::NONE
             .fill(HEADER_BG)
@@ -303,7 +393,7 @@ impl OpenMacApp {
             .inner_margin(egui::Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Brand & Apple Silicon badge
+                    // Brand title & Apple Silicon hardware summary pill
                     ui.label(
                         egui::RichText::new("OpenMacAnalysis")
                             .size(16.0)
@@ -333,7 +423,7 @@ impl OpenMacApp {
                             );
                         });
 
-                    // Right-aligned live controls
+                    // Right-aligned live controls: Pause/Live toggle and refresh interval presets.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let status_color = if self.paused { ACCENT_AMBER } else { ACCENT_EMERALD };
                         let status_label = if self.paused { "Paused" } else { "Live" };
@@ -386,6 +476,12 @@ impl OpenMacApp {
             });
     }
 
+    /// Renders the horizontal five-tab navigation strip and triggers lazy data loads on tab switch.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable application state updated with the newly selected `active_section`.
+    /// - `ui`: Target `egui` layout region inside the top panel.
+    /// - `ctx`: Global `egui` context forwarded when starting a background IOKit scan.
     fn render_tab_strip(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         egui::Frame::NONE
             .fill(theme::BG_BASE)
@@ -395,6 +491,7 @@ impl OpenMacApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    // Draw one styled tab button per ToolSection and kick off lazy collectors on selection.
                     for tab in [
                         ToolSection::SystemUsage,
                         ToolSection::SystemInfo,
@@ -429,7 +526,9 @@ impl OpenMacApp {
                             if tab == ToolSection::SystemInfo && self.sysinfo.is_none() {
                                 self.trigger_sysinfo_scan(ctx);
                             } else if tab == ToolSection::Processes {
-                                let mut ps = self.process_collector.sample();
+                                let mut ps = self
+                                    .process_collector
+                                    .sample_with_memory_used(self.snapshot.memory.used_bytes);
                                 if self.redact {
                                     redact_process_snapshot(&mut ps);
                                 }
@@ -441,11 +540,16 @@ impl OpenMacApp {
             });
     }
 
+    /// Renders the CPU Cores dashboard card with aggregate pills, sparkline, and per-cluster core tiles.
+    ///
+    /// # Parameters
+    /// - `self`: Application state supplying the current CPU snapshot.
+    /// - `ui`: Target `egui` layout region.
     fn render_cpu_card(&self, ui: &mut Ui) {
         let cpu = &self.snapshot.cpu;
         card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            // Card header
+            // Card header: overall utilization readout, User/System/Load pills, and trend sparkline.
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("CPU Cores")
@@ -539,6 +643,7 @@ impl OpenMacApp {
                     .map(|c| c.to_ascii_uppercase().to_string())
                     .unwrap_or_default();
 
+                // Wrap individual core tiles across rows with per-core user/system/idle hover tooltips.
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     for &core_idx in &cluster.core_indices {
@@ -572,11 +677,16 @@ impl OpenMacApp {
         });
     }
 
+    /// Renders the Graphics Cores (Metal GPU) card with utilization pills, sparkline, and GPU core tiles.
+    ///
+    /// # Parameters
+    /// - `self`: Application state supplying the current GPU snapshot.
+    /// - `ui`: Target `egui` layout region.
     fn render_gpu_card(&self, ui: &mut Ui) {
         let gpu = &self.snapshot.gpu;
         card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            // Card header
+            // Card header: overall GPU utilization, Renderer/Tiler/VRAM pills, and trend sparkline.
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("Graphics Cores")
@@ -692,6 +802,11 @@ impl OpenMacApp {
         });
     }
 
+    /// Renders the Memory Usage card with pressure/category pills and a multi-series percentage graph.
+    ///
+    /// # Parameters
+    /// - `self`: Application state supplying the current memory snapshot and rolling history.
+    /// - `ui`: Target `egui` layout region.
     fn render_memory_card(&self, ui: &mut Ui) {
         let mem = &self.snapshot.memory;
         let pressure_color = match mem.pressure {
@@ -701,6 +816,7 @@ impl OpenMacApp {
         };
 
         card_frame().show(ui, |ui| {
+            // Header row with used/total memory readout and VM breakdown pills.
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("Memory Usage")
@@ -739,7 +855,7 @@ impl OpenMacApp {
                 draw_pill(
                     ui,
                     TEXT_MUTED,
-                    "Free",
+                    "Available",
                     &format_ram_bytes(mem.available_bytes),
                 );
                 if mem.swap_total_bytes > 0 {
@@ -758,6 +874,7 @@ impl OpenMacApp {
 
             ui.add_space(10.0);
 
+            // Project rolling VM memory history into four overlaid percentage series (0..=100%).
             let used_hist: Vec<f32> = mem.history.iter().map(|p| p.used_pct).collect();
             let wired_hist: Vec<f32> = mem.history.iter().map(|p| p.wired_pct).collect();
             let comp_hist: Vec<f32> = mem.history.iter().map(|p| p.compressed_pct).collect();
@@ -804,6 +921,11 @@ impl OpenMacApp {
         });
     }
 
+    /// Renders the Disk Usage & I/O card combining mounted volume capacity bars with a live throughput graph.
+    ///
+    /// # Parameters
+    /// - `self`: Application state supplying mounted volumes and disk I/O history.
+    /// - `ui`: Target `egui` layout region.
     fn render_disk_card(&self, ui: &mut Ui) {
         let disk = &self.snapshot.disk;
 
@@ -861,6 +983,11 @@ impl OpenMacApp {
         });
     }
 
+    /// Renders horizontal storage capacity bars for all detected mounted volumes.
+    ///
+    /// # Parameters
+    /// - `self`: Application state supplying the current mounted volume list.
+    /// - `ui`: Target `egui` layout region.
     fn render_disk_volumes(&self, ui: &mut Ui) {
         let disk = &self.snapshot.disk;
         ui.label(
@@ -897,6 +1024,11 @@ impl OpenMacApp {
         }
     }
 
+    /// Renders the auto-scaled live disk read/write throughput time-series graph (in MB/s or GB/s).
+    ///
+    /// # Parameters
+    /// - `self`: Application state supplying the rolling disk I/O history.
+    /// - `ui`: Target `egui` layout region.
     fn render_disk_io_graph(&self, ui: &mut Ui) {
         let disk = &self.snapshot.disk;
         ui.horizontal(|ui| {
@@ -968,12 +1100,23 @@ impl OpenMacApp {
             &series,
         );
     }
+
+    /// Advances the automated screenshot capture state machine by one frame.
+    ///
+    /// For each queued tab: switches `active_section`, waits `settle_frames` frames
+    /// for layout and paint convergence, dispatches `ViewportCommand::Screenshot`,
+    /// saves the returned `Event::Screenshot` RGBA buffer as PNG, and closes the
+    /// window once all tabs have been captured.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable application state holding `capture_queue` and `active_section`.
+    /// - `ctx`: Global `egui` context inspected for screenshot events and used to send viewport commands.
     fn step_screenshot_capture(&mut self, ctx: &egui::Context) {
         let Some(queue) = self.capture_queue.as_mut() else {
             return;
         };
 
-        // Check whether a completed screenshot event arrived this frame.
+        // Phase 1: Check whether a completed screenshot event arrived this frame.
         let mut received_img: Option<std::sync::Arc<egui::ColorImage>> = None;
         ctx.input(|i| {
             for ev in &i.events {
@@ -983,6 +1126,7 @@ impl OpenMacApp {
             }
         });
 
+        // Phase 2: Persist the received framebuffer PNG and advance to the next queued tab.
         if let Some(img) = received_img {
             if let Some((_, filename)) = queue.steps.get(queue.current_idx) {
                 let path = queue.dir.join(filename);
@@ -1003,6 +1147,7 @@ impl OpenMacApp {
             }
         }
 
+        // Phase 3: Activate the target tab, count down settle frames, then dispatch Screenshot.
         if let Some(&(section, _)) = queue.steps.get(queue.current_idx) {
             self.active_section = section;
             if !queue.awaiting_event {
@@ -1023,6 +1168,14 @@ impl OpenMacApp {
     }
 }
 
+/// Encodes an `egui::ColorImage` framebuffer as an 8-bit RGBA PNG file on disk.
+///
+/// # Parameters
+/// - `path`: Output filesystem path to create or truncate.
+/// - `image`: Source `egui::ColorImage` containing `[width, height]` pixel dimensions and RGBA pixels.
+///
+/// # Returns
+/// `Ok(())` when the PNG header and image data are flushed successfully, or an [`std::io::Error`] on failure.
 fn save_color_image_png(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
     let file = File::create(path)?;
     let w = BufWriter::new(file);
@@ -1043,16 +1196,27 @@ fn save_color_image_png(path: &std::path::Path, image: &egui::ColorImage) -> std
 }
 
 impl eframe::App for OpenMacApp {
+    /// Drives one frame of the OpenMacAnalysis UI loop: applies the dark theme on first
+    /// run, steps screenshot capture, polls telemetry/background workers, and renders the
+    /// top header, tab strip, and active central view.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable application state.
+    /// - `ctx`: Global `egui` context for the current frame.
+    /// - `_frame`: Native window frame handle (unused).
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Apply global dark visuals once on startup.
         if !self.theme_initialized {
             apply_theme(ctx);
             self.theme_initialized = true;
         }
 
+        // Advance background state machines and periodic telemetry polling before rendering.
         self.step_screenshot_capture(ctx);
         self.maybe_refresh(ctx);
         self.poll_sysinfo();
 
+        // Persistent top chrome: hardware summary header + five-tab navigation strip.
         egui::TopBottomPanel::top("header_panel")
             .frame(egui::Frame::NONE.fill(theme::BG_BASE))
             .show(ctx, |ui| {
@@ -1060,6 +1224,7 @@ impl eframe::App for OpenMacApp {
                 self.render_tab_strip(ui, ctx);
             });
 
+        // Scrollable central viewport dispatching to the active tab renderer.
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -1111,7 +1276,13 @@ impl eframe::App for OpenMacApp {
                             }
                             ToolSection::Processes => {
                                 if self.process_snapshot.is_none() {
-                                    self.process_snapshot = Some(self.process_collector.sample());
+                                    let mut ps = self
+                                        .process_collector
+                                        .sample_with_memory_used(self.snapshot.memory.used_bytes);
+                                    if self.redact {
+                                        redact_process_snapshot(&mut ps);
+                                    }
+                                    self.process_snapshot = Some(ps);
                                 }
                                 if let Some(psnap) = self.process_snapshot.as_ref() {
                                     render_processes_tab(

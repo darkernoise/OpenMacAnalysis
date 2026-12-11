@@ -49,6 +49,13 @@ pub enum ActiveTool {
 }
 
 impl ActiveTool {
+    /// Returns the human-readable sub-tool selector button label.
+    ///
+    /// # Parameters
+    /// - `self`: Sub-tool variant.
+    ///
+    /// # Returns
+    /// Static display label for the tool selector bar.
     fn label(self) -> &'static str {
         match self {
             ActiveTool::Ping => "Ping",
@@ -60,15 +67,27 @@ impl ActiveTool {
     }
 }
 
+/// Preset ICMP echo request count modes passed to `/sbin/ping`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PingCount {
+    /// Send exactly `4` ICMP echo requests.
     Four,
+    /// Send exactly `10` ICMP echo requests.
     Ten,
+    /// Send exactly `20` ICMP echo requests.
     Twenty,
+    /// Stream ICMP echo requests continuously until cancelled by the user.
     Continuous,
 }
 
 impl PingCount {
+    /// Returns the compact button label for this ping count preset.
+    ///
+    /// # Parameters
+    /// - `self`: Ping count preset.
+    ///
+    /// # Returns
+    /// Static display string (`"4"`, `"10"`, `"20"`, or `"Continuous"`).
     fn label(self) -> &'static str {
         match self {
             PingCount::Four => "4",
@@ -78,6 +97,13 @@ impl PingCount {
         }
     }
 
+    /// Returns the numeric `-c` CLI argument value for `/sbin/ping`, or `None` for continuous mode.
+    ///
+    /// # Parameters
+    /// - `self`: Ping count preset.
+    ///
+    /// # Returns
+    /// `Some(count_str)` for bounded runs, or `None` when pinging continuously.
     fn count_arg(self) -> Option<&'static str> {
         match self {
             PingCount::Four => Some("4"),
@@ -88,16 +114,23 @@ impl PingCount {
     }
 }
 
+/// Active sub-view inside the Route Display utility.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RouteSubMode {
+    /// Interactive filterable snapshot of the macOS kernel routing table (`netstat -rn`).
     Table,
+    /// Live streaming network hop probe via `/usr/sbin/traceroute`.
     Traceroute,
 }
 
+/// Address-family filter applied to the kernel routing table view.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RouteFamilyFilter {
+    /// Display both IPv4 and IPv6 routes.
     All,
+    /// Display only IPv4 routes.
     Ipv4,
+    /// Display only IPv6 routes.
     Ipv6,
 }
 
@@ -107,54 +140,96 @@ pub struct ToolsViewState {
     pub active_tool: ActiveTool,
 
     // Ping state
+    /// Target hostname or IP address input for `/sbin/ping`.
     ping_host: String,
+    /// Selected echo count preset (`4`, `10`, `20`, or `Continuous`).
     ping_count: PingCount,
+    /// Active background `/sbin/ping` job handle while running.
     ping_job: Option<RunningToolJob>,
+    /// Accumulated stdout/stderr lines from the latest ping run.
     ping_lines: Vec<String>,
+    /// Parsed live packet loss, min/avg/max RTT (ms), jitter (ms), and RTT series.
     ping_stats: PingStats,
+    /// Validation or non-zero exit error message displayed below the ping controls.
     ping_error: Option<String>,
 
     // DNS state
+    /// Target domain name or IP (for `PTR` lookups) passed to `/usr/bin/dig`.
     dns_domain: String,
+    /// Selected DNS record type string (e.g., `"A"`, `"AAAA"`, `"MX"`, `"PTR"`).
     dns_type: String,
+    /// Optional custom DNS resolver IP/hostname (`@server`); empty uses system default.
     dns_server: String,
+    /// Active background `/usr/bin/dig` job handle while running.
     dns_job: Option<RunningToolJob>,
+    /// Accumulated stdout/stderr lines from the latest `dig` run.
     dns_lines: Vec<String>,
+    /// Structured summary parsed from `dig` output (status, query time in ms, answers).
     dns_summary: DnsSummary,
+    /// Validation or non-zero exit error message for the DNS query tool.
     dns_error: Option<String>,
 
     // Route & Traceroute state
+    /// Active sub-mode inside Route Display (`Table` vs `Traceroute`).
     route_mode: RouteSubMode,
+    /// Address family filter (`All`, `Ipv4`, `Ipv6`) applied to `routes`.
     route_family: RouteFamilyFilter,
+    /// Case-insensitive substring filter applied across destination, gateway, flags, and netif.
     route_filter: String,
+    /// Cached kernel routing table entries loaded from `netstat -rn`.
     routes: Vec<RouteEntry>,
+    /// `true` once the kernel routing table has been queried at least once.
     routes_loaded: bool,
+    /// Error message recorded if querying the kernel routing table failed.
     routes_error: Option<String>,
+    /// Target hostname or IP address input for `/usr/sbin/traceroute`.
     trace_host: String,
+    /// When `false`, passes `-n` to skip reverse DNS lookup for faster hop display.
     trace_resolve: bool,
+    /// Maximum TTL hop limit passed via `-m` (`15`, `20`, or `30` hops).
     trace_max_hops: u32,
+    /// Active background `/usr/sbin/traceroute` job handle while running.
     trace_job: Option<RunningToolJob>,
+    /// Accumulated stdout/stderr lines from the latest traceroute run.
     trace_lines: Vec<String>,
+    /// Validation or non-zero exit error message for traceroute.
     trace_error: Option<String>,
 
     // Whois state
+    /// Target domain name or IP address passed to `/usr/bin/whois`.
     whois_query: String,
+    /// Case-insensitive substring filter applied to the raw WHOIS console lines.
     whois_filter: String,
+    /// Active background `/usr/bin/whois` job handle while running.
     whois_job: Option<RunningToolJob>,
+    /// Accumulated stdout/stderr lines from the latest WHOIS lookup.
     whois_lines: Vec<String>,
+    /// Extracted registration metadata highlights parsed upon WHOIS completion.
     whois_highlights: WhoisHighlights,
+    /// Validation or non-zero exit error message for WHOIS.
     whois_error: Option<String>,
 
     // Speed Test state
+    /// When `true`, passes `-s` to `/usr/bin/networkQuality` for sequential DL/UL testing.
     speed_sequential: bool,
+    /// Optional BSD interface name passed via `-I` (empty selects system default route).
     speed_interface: String,
+    /// Active background `/usr/bin/networkQuality` job handle while running.
     speed_job: Option<RunningToolJob>,
+    /// Accumulated stdout/stderr lines from the latest speed test run.
     speed_lines: Vec<String>,
+    /// Incrementally parsed download/upload capacity (Mbps), responsiveness (RPM), and latency (ms).
     speed_result: SpeedTestResult,
+    /// Validation or non-zero exit error message for the speed test.
     speed_error: Option<String>,
 }
 
 impl Default for ToolsViewState {
+    /// Creates a [`ToolsViewState`] initialized with safe default targets (`1.1.1.1`, `apple.com`)
+    /// and no active background jobs.
+    ///
+    /// # Returns
+    /// A fresh [`ToolsViewState`] focused on [`ActiveTool::Ping`].
     fn default() -> Self {
         Self {
             active_tool: ActiveTool::Ping,
@@ -206,10 +281,18 @@ impl Default for ToolsViewState {
 
 impl ToolsViewState {
     /// Polls any active background tool jobs and drains their streaming output lines.
+    ///
+    /// Drains non-blocking `ToolEvent` queues for Ping, DNS, Traceroute, Whois, and Speed
+    /// Test, incrementally updates live parsed metrics/summaries, clears finished jobs, and
+    /// schedules a `120` ms repaint while any job remains active.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable tools state whose running jobs, line buffers, and parsed summaries are updated.
+    /// - `ctx`: Global `egui` context used to schedule periodic repaints while jobs are running.
     pub fn poll_jobs(&mut self, ctx: &egui::Context) {
         let mut any_running = false;
 
-        // 1. Ping
+        // 1. Ping: drain streaming ICMP lines and update live RTT stats.
         if let Some(job) = &self.ping_job {
             let events = job.drain_events();
             let mut finished = false;
@@ -243,7 +326,7 @@ impl ToolsViewState {
             }
         }
 
-        // 2. DNS
+        // 2. DNS: drain dig output and parse structured answer table upon completion.
         if let Some(job) = &self.dns_job {
             let events = job.drain_events();
             let mut finished = false;
@@ -275,7 +358,7 @@ impl ToolsViewState {
             }
         }
 
-        // 3. Traceroute
+        // 3. Traceroute: append streaming hop lines until process exit or cancellation.
         if let Some(job) = &self.trace_job {
             let events = job.drain_events();
             let mut finished = false;
@@ -306,7 +389,7 @@ impl ToolsViewState {
             }
         }
 
-        // 4. Whois
+        // 4. Whois: buffer response lines and extract registration highlights upon exit.
         if let Some(job) = &self.whois_job {
             let events = job.drain_events();
             let mut finished = false;
@@ -338,7 +421,7 @@ impl ToolsViewState {
             }
         }
 
-        // 5. Speed Test
+        // 5. Speed Test: stream networkQuality lines and re-parse gauges incrementally.
         if let Some(job) = &self.speed_job {
             let events = job.drain_events();
             let mut finished = false;
@@ -374,12 +457,17 @@ impl ToolsViewState {
             }
         }
 
+        // Keep repainting at ~8 Hz while any background utility is actively streaming output.
         if any_running {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
     }
 
     /// Loads or refreshes the macOS kernel routing table, applying redaction if enabled.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable tools state receiving the parsed `routes` list or `routes_error`.
+    /// - `redact`: When `true`, scrubs non-loopback/non-multicast destinations and gateways to RFC 5737/3849 documentation prefixes.
     pub fn refresh_routes(&mut self, redact: bool) {
         self.routes_loaded = true;
         match query_routing_table() {
@@ -397,6 +485,13 @@ impl ToolsViewState {
     }
 
     /// Populates representative redacted sample state for automated documentation screenshots.
+    ///
+    /// Seeds a 10-packet RFC 5737 (`192.0.2.1`) ping session with realistic RTTs (`11.4..=14.6` ms)
+    /// and preloads the routing table.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable tools state to populate.
+    /// - `redact`: Forwarded to `refresh_routes` to redact routing table entries when `true`.
     pub fn populate_demo_preview(&mut self, redact: bool) {
         self.active_tool = ActiveTool::Ping;
         self.ping_host = "192.0.2.1".to_string();
@@ -421,6 +516,11 @@ impl ToolsViewState {
     }
 }
 
+/// Replaces private/routable IPv4 and IPv6 routing table entries with RFC 5737 / RFC 3849
+/// documentation addresses while preserving `default`, loopback, multicast, and link-layer markers.
+///
+/// # Parameters
+/// - `routes`: Mutable slice of [`RouteEntry`] records scrubbed in place.
 fn redact_routes(routes: &mut [RouteEntry]) {
     for (idx, r) in routes.iter_mut().enumerate() {
         if r.family == "IPv4" {
@@ -447,6 +547,15 @@ fn redact_routes(routes: &mut [RouteEntry]) {
 }
 
 /// Renders the Tools tab containing Ping, DNS Query, Route Display, Whois, and Speed Test.
+///
+/// Polls all running background jobs at the start of each frame, renders the five-button
+/// sub-tool selector bar (marking running jobs with `*`), and dispatches to the active sub-tool.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `ctx`: Global `egui` context used for repaints, clipboard copy, and spawning background callbacks.
+/// - `redact`: When `true`, redacts routing table output on load/refresh.
+/// - `state`: Mutable [`ToolsViewState`] holding all sub-tool inputs, jobs, and output buffers.
 pub fn render_tools_tab(
     ui: &mut Ui,
     ctx: &egui::Context,
@@ -456,7 +565,7 @@ pub fn render_tools_tab(
     state.poll_jobs(ctx);
     ui.spacing_mut().item_spacing.y = 12.0;
 
-    // Sub-tool selector bar
+    // Sub-tool selector bar with active indicator and running-job asterisk markers.
     card_frame().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -525,6 +634,13 @@ pub fn render_tools_tab(
     }
 }
 
+/// Renders the Ping sub-tool card: host/count controls, live RTT statistics pills,
+/// auto-scaled RTT latency graph (ms), and streaming console output.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `ctx`: Global `egui` context cloned into the `/sbin/ping` job repaint callback and copy action.
+/// - `state`: Mutable [`ToolsViewState`] storing ping inputs, job handle, stats, and lines.
 fn render_ping_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState) {
     let running = state.ping_job.is_some();
 
@@ -653,6 +769,13 @@ fn render_ping_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState
     });
 }
 
+/// Renders the DNS Query sub-tool card with domain/resolver/record-type controls,
+/// parsed status pills, structured answer grid, and raw `dig` console output.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `ctx`: Global `egui` context cloned into the `/usr/bin/dig` job repaint callback and copy action.
+/// - `state`: Mutable [`ToolsViewState`] storing DNS inputs, job handle, parsed summary, and output lines.
 fn render_dns_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState) {
     let running = state.dns_job.is_some();
 
@@ -845,6 +968,14 @@ fn render_dns_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState)
     });
 }
 
+/// Renders the Route Display sub-tool card switching between the kernel routing table
+/// and live Traceroute views.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `ctx`: Global `egui` context forwarded to Traceroute job execution and console copy.
+/// - `redact`: When `true`, scrubs routing table entries when loading or refreshing.
+/// - `state`: Mutable [`ToolsViewState`] storing route mode, cached routes, and traceroute state.
 fn render_route_tool(
     ui: &mut Ui,
     ctx: &egui::Context,
@@ -887,6 +1018,12 @@ fn render_route_tool(
     });
 }
 
+/// Renders the filterable IPv4/IPv6 kernel routing table (`netstat -rn`) with a Refresh action.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `redact`: Forwarded to `state.refresh_routes` when the user clicks Refresh Routes.
+/// - `state`: Mutable [`ToolsViewState`] supplying cached `routes`, family filter, and text query.
 fn render_routing_table_view(ui: &mut Ui, redact: bool, state: &mut ToolsViewState) {
     ui.horizontal_wrapped(|ui| {
         ui.add(
@@ -1044,6 +1181,13 @@ fn render_routing_table_view(ui: &mut Ui, redact: bool, state: &mut ToolsViewSta
         });
 }
 
+/// Renders the interactive Traceroute sub-view with target host, max hops, hostname-resolution
+/// toggle, and streaming hop output console.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `ctx`: Global `egui` context cloned into the `/usr/sbin/traceroute` job repaint callback.
+/// - `state`: Mutable [`ToolsViewState`] storing traceroute parameters, job handle, and output lines.
 fn render_traceroute_view(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState) {
     let running = state.trace_job.is_some();
     let mut run_clicked = false;
@@ -1133,6 +1277,13 @@ fn render_traceroute_view(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsVie
     );
 }
 
+/// Renders the Whois sub-tool card with domain/IP lookup input, output filter,
+/// extracted Registration Highlights table, and filterable raw console output.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `ctx`: Global `egui` context cloned into the `/usr/bin/whois` job repaint callback and copy action.
+/// - `state`: Mutable [`ToolsViewState`] storing WHOIS inputs, job handle, highlights, and lines.
 fn render_whois_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState) {
     let running = state.whois_job.is_some();
 
@@ -1258,6 +1409,13 @@ fn render_whois_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewStat
     });
 }
 
+/// Renders the macOS native Speed Test (`networkQuality`) sub-tool card with sequential/interface
+/// options, four live gauge cards (Download, Upload, Responsiveness, Latency), and raw output console.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `ctx`: Global `egui` context cloned into the `/usr/bin/networkQuality` job repaint callback.
+/// - `state`: Mutable [`ToolsViewState`] storing speed test options, job handle, parsed gauges, and lines.
 fn render_speed_test_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState) {
     let running = state.speed_job.is_some();
 
@@ -1441,6 +1599,15 @@ fn render_speed_test_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsVie
     });
 }
 
+/// Renders a single rounded speed/responsiveness gauge card with a proportional progress bar.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region inside one column of the 4-column gauge strip.
+/// - `title`: Gauge heading (e.g., `"Download"`, `"Responsiveness"`).
+/// - `value`: Primary large monospace metric readout string (e.g., `"512.4 Mbps"` or `"—"`).
+/// - `fill_frac`: Normalized bar fill fraction in `0.0..=1.0` (clamped).
+/// - `accent`: Accent color for both the primary numeric readout and the gauge bar fill.
+/// - `subtitle`: Muted explanatory caption rendered beneath the progress bar.
 fn render_speed_gauge_card(
     ui: &mut Ui,
     title: &str,
@@ -1471,6 +1638,7 @@ fn render_speed_gauge_card(
                     .color(accent),
             );
             ui.add_space(6.0);
+            // Custom-painted 8 pt rounded horizontal gauge track and proportional fill bar.
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
             let painter = ui.painter_at(rect);
@@ -1494,6 +1662,17 @@ fn render_speed_gauge_card(
         });
 }
 
+/// Renders a scrollable monospace console output well with line count and Copy Output button.
+///
+/// Automatically sticks to the bottom as new lines stream in from background tool jobs.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `ctx`: Global `egui` context used to copy all output lines to the system clipboard.
+/// - `salt`: Unique `egui` scroll-area ID salt for this tool's console.
+/// - `height`: Maximum scroll viewport height in logical points.
+/// - `lines`: Ordered output lines captured from the tool's stdout/stderr.
+/// - `empty_hint`: Placeholder instructional text shown when `lines` is empty.
 fn render_console_output(
     ui: &mut Ui,
     ctx: &egui::Context,
@@ -1502,6 +1681,7 @@ fn render_console_output(
     lines: &[String],
     empty_hint: &str,
 ) {
+    // Console header bar: title, line count, and clipboard copy button.
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("Output")
@@ -1523,6 +1703,7 @@ fn render_console_output(
     });
     ui.add_space(4.0);
 
+    // Recessed bidirectional scroll area anchored to bottom for live streaming logs.
     egui::Frame::NONE
         .fill(WELL_BG)
         .stroke(Stroke::new(1.0_f32, CARD_BORDER))
@@ -1556,6 +1737,14 @@ fn render_console_output(
         });
 }
 
+/// Renders a blue-accented primary action button (used to launch network utilities).
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `label`: Button label text.
+///
+/// # Returns
+/// The [`egui::Response`] from adding the button to `ui`.
 fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
     let btn = egui::Button::new(
         egui::RichText::new(label)
@@ -1568,6 +1757,14 @@ fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
     ui.add(btn)
 }
 
+/// Renders a red-accented destructive/cancellation button (used to stop running jobs).
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `label`: Button label text.
+///
+/// # Returns
+/// The [`egui::Response`] from adding the button to `ui`.
 fn danger_button(ui: &mut Ui, label: &str) -> egui::Response {
     let btn = egui::Button::new(
         egui::RichText::new(label)

@@ -20,7 +20,11 @@
 //! telemetry collectors (`IOKit`, `CoreFoundation`, `CoreWLAN`, `Foundation`,
 //! and the Objective-C runtime `libobjc`).
 
+/// Emits Cargo linker directives required to link native macOS system frameworks.
 fn main() {
+    // Link macOS frameworks and the Objective-C runtime only when targeting macOS:
+    // - IOKit & CoreFoundation: hardware registry, GPU, and block storage telemetry.
+    // - CoreWLAN, Foundation & libobjc: Wi-Fi PHY/radio telemetry via Objective-C FFI.
     #[cfg(target_os = "macos")]
     {
         println!("cargo:rustc-link-lib=framework=IOKit");

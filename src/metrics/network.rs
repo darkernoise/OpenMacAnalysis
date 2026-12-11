@@ -30,12 +30,42 @@ use std::os::raw::{c_char, c_void};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+// Objective-C runtime FFI bindings used to query macOS CoreWLAN (`CWWiFiClient` / `CWInterface`)
+// inside a scoped autorelease pool without pulling in heavy wrapper crates.
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    /// Looks up a registered Objective-C class object by its null-terminated C name.
+    ///
+    /// # Parameters
+    /// * `name` - Null-terminated ASCII class name (for example, `"CWWiFiClient"`).
+    ///
+    /// # Returns
+    /// Pointer to the Objective-C `Class` object, or null if the class is not loaded.
     fn objc_getClass(name: *const c_char) -> *mut c_void;
+
+    /// Registers and returns an Objective-C selector (`SEL`) for the given method name.
+    ///
+    /// # Parameters
+    /// * `name` - Null-terminated selector string (for example, `"transmitRate"`).
+    ///
+    /// # Returns
+    /// Opaque Objective-C selector pointer (`SEL`).
     fn sel_registerName(name: *const c_char) -> *mut c_void;
+
+    /// Untyped Objective-C message dispatch entry point; must be transmuted to the exact target
+    /// method signature before invocation.
     fn objc_msgSend();
+
+    /// Pushes a new Objective-C autorelease pool onto the current thread's pool stack.
+    ///
+    /// # Returns
+    /// Opaque autorelease pool token to be passed to `objc_autoreleasePoolPop`.
     fn objc_autoreleasePoolPush() -> *mut c_void;
+
+    /// Pops and drains the Objective-C autorelease pool created by `objc_autoreleasePoolPush`.
+    ///
+    /// # Parameters
+    /// * `pool` - Opaque autorelease pool token previously returned by `objc_autoreleasePoolPush`.
     fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
@@ -82,6 +112,9 @@ pub struct WifiInfo {
 
 impl WifiInfo {
     /// Converts RSSI in dBm (`-95..-30`) to a `0..100` signal quality percentage.
+    ///
+    /// # Returns
+    /// Clamped signal quality percentage (`0.0..=100.0`), or `0.0` when disconnected or RSSI is zero.
     pub fn signal_quality_pct(&self) -> f32 {
         if !self.connected || self.rssi_dbm == 0 {
             return 0.0;
@@ -90,6 +123,9 @@ impl WifiInfo {
     }
 
     /// Returns a qualitative signal rating (`"Excellent"`, `"Good"`, `"Fair"`, `"Weak"`, or `"Disconnected"`).
+    ///
+    /// # Returns
+    /// Static human-readable signal quality tier derived from `rssi_dbm` and connection state.
     pub fn signal_rating(&self) -> &'static str {
         if !self.connected || self.rssi_dbm == 0 {
             return "Disconnected";
@@ -137,7 +173,7 @@ pub struct NetworkInterfaceInfo {
     pub ipv6_addrs: Vec<String>,
     /// Interface Maximum Transmission Unit in bytes.
     pub mtu: u32,
-    /// Nominal interface baud rate reported by `if_data.ifi_baudrate`.
+    /// Nominal interface baud rate in bits per second reported by `if_data.ifi_baudrate`.
     pub baudrate_bps: u64,
     /// Cumulative received bytes since boot.
     pub rx_bytes_total: u64,
@@ -193,27 +229,47 @@ pub struct NetworkSnapshot {
     pub route_dns: RouteDnsInfo,
 }
 
+/// Previous sample's cumulative byte counters for a single BSD network interface.
 #[derive(Clone, Copy, Default)]
 struct PrevIfCounters {
+    /// Cumulative received bytes observed on the previous tick (bytes).
     rx_bytes: u64,
+    /// Cumulative transmitted bytes observed on the previous tick (bytes).
     tx_bytes: u64,
 }
 
 /// Stateful collector for CoreWLAN Wi-Fi metrics, per-interface BSD byte deltas, and routing/DNS.
 pub struct NetworkCollector {
+    /// Map from BSD interface name to the previous sample's cumulative Rx/Tx byte counts.
     prev_counters: HashMap<String, PrevIfCounters>,
+    /// Monotonic timestamp of the prior sample used to compute elapsed delta seconds.
     prev_time: Instant,
+    /// Rolling ring buffer of wireless PHY link speed and Rx/Tx throughput samples.
     wifi_history: VecDeque<WirelessSpeedPoint>,
+    /// Maximum number of samples retained in `wifi_history` (sample count).
     max_history: usize,
+    /// Highest negotiated wireless PHY link speed observed during this session (Mbps).
     peak_link_speed_mbps: f64,
+    /// Highest live Wi-Fi download throughput observed during this session (Mbps).
     peak_wifi_rx_mbps: f64,
+    /// Highest live Wi-Fi upload throughput observed during this session (Mbps).
     peak_wifi_tx_mbps: f64,
+    /// Cached default gateway and DNS resolver details refreshed periodically.
     cached_route_dns: RouteDnsInfo,
+    /// Monotonic timestamp of the most recent route/DNS refresh, or `None` if unpopulated.
     last_route_dns_refresh: Option<Instant>,
 }
 
 impl NetworkCollector {
+    /// Creates a new [`NetworkCollector`] seeded with baseline BSD interface byte counters.
+    ///
+    /// # Parameters
+    /// * `max_history` - Maximum number of [`WirelessSpeedPoint`] entries retained in the rolling history buffer.
+    ///
+    /// # Returns
+    /// Initialized [`NetworkCollector`] ready to compute live per-interface transfer rates on subsequent samples.
     pub fn new(max_history: usize) -> Self {
+        // Seed baseline byte counters so the first live sample can compute clean deltas.
         let initial_ifs = query_interfaces();
         let mut prev_counters = HashMap::new();
         for iface in &initial_ifs {
@@ -239,6 +295,12 @@ impl NetworkCollector {
         }
     }
 
+    /// Collects a fresh [`NetworkSnapshot`] combining `CoreWLAN`, `getifaddrs` counter deltas,
+    /// and cached routing/DNS state.
+    ///
+    /// # Returns
+    /// Point-in-time [`NetworkSnapshot`] containing Wi-Fi radio telemetry, rolling history,
+    /// session peaks, sorted interfaces, and routing/DNS configuration.
     pub fn sample(&mut self) -> NetworkSnapshot {
         let now = Instant::now();
         let dt = now.duration_since(self.prev_time).as_secs_f64();
@@ -259,6 +321,7 @@ impl NetworkCollector {
         let mut total_rx_bps = 0.0f64;
         let mut total_tx_bps = 0.0f64;
 
+        // Compute per-interface byte/sec rates from cumulative deltas and correlate the Wi-Fi adapter.
         for iface in &mut interfaces {
             if !wifi.interface_name.is_empty() && iface.name == wifi.interface_name {
                 iface.is_wireless = true;
@@ -288,6 +351,7 @@ impl NetworkCollector {
             }
 
             if iface.is_wireless {
+                // Convert bytes/sec into decimal megabits/sec (Mbps).
                 wifi.rx_mbps = (iface.rx_bytes_per_sec * 8.0) / 1_000_000.0;
                 wifi.tx_mbps = (iface.tx_bytes_per_sec * 8.0) / 1_000_000.0;
                 if wifi.hardware_mac.is_none() {
@@ -304,6 +368,7 @@ impl NetworkCollector {
 
         self.prev_time = now;
 
+        // Update session peak wireless metrics and append to the bounded rolling history buffer.
         if wifi.transmit_rate_mbps > self.peak_link_speed_mbps {
             self.peak_link_speed_mbps = wifi.transmit_rate_mbps;
         }
@@ -357,6 +422,14 @@ impl NetworkCollector {
     }
 }
 
+/// Sends a zero-argument Objective-C message returning an object pointer (`id`).
+///
+/// # Parameters
+/// * `obj` - Receiver Objective-C object or class pointer; null returns null safely.
+/// * `sel_name` - Objective-C selector name to dispatch.
+///
+/// # Returns
+/// Returned Objective-C object pointer, or null if `obj` is null or selector creation fails.
 #[cfg(target_os = "macos")]
 unsafe fn msg_send_ptr(obj: *mut c_void, sel_name: &str) -> *mut c_void {
     if obj.is_null() {
@@ -365,12 +438,21 @@ unsafe fn msg_send_ptr(obj: *mut c_void, sel_name: &str) -> *mut c_void {
     let Ok(c_sel) = CString::new(sel_name) else {
         return std::ptr::null_mut();
     };
+    // Transmute objc_msgSend to a pointer-returning ABI signature before invoking.
     let sel = unsafe { sel_registerName(c_sel.as_ptr()) };
     let func: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
         unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { func(obj, sel) }
 }
 
+/// Sends a zero-argument Objective-C message returning a `BOOL` (`i8`).
+///
+/// # Parameters
+/// * `obj` - Receiver Objective-C object pointer; null returns `false`.
+/// * `sel_name` - Objective-C selector name to dispatch.
+///
+/// # Returns
+/// `true` if the Objective-C method returned a non-zero `BOOL`, otherwise `false`.
 #[cfg(target_os = "macos")]
 unsafe fn msg_send_bool(obj: *mut c_void, sel_name: &str) -> bool {
     if obj.is_null() {
@@ -379,12 +461,21 @@ unsafe fn msg_send_bool(obj: *mut c_void, sel_name: &str) -> bool {
     let Ok(c_sel) = CString::new(sel_name) else {
         return false;
     };
+    // Transmute objc_msgSend to an i8-returning ABI signature matching Objective-C BOOL.
     let sel = unsafe { sel_registerName(c_sel.as_ptr()) };
     let func: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
         unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { func(obj, sel) != 0 }
 }
 
+/// Sends a zero-argument Objective-C message returning an `NSInteger` (`isize`).
+///
+/// # Parameters
+/// * `obj` - Receiver Objective-C object pointer; null returns `0`.
+/// * `sel_name` - Objective-C selector name to dispatch.
+///
+/// # Returns
+/// Signed integer result from the Objective-C method, or `0` on null receiver.
 #[cfg(target_os = "macos")]
 unsafe fn msg_send_isize(obj: *mut c_void, sel_name: &str) -> isize {
     if obj.is_null() {
@@ -393,12 +484,21 @@ unsafe fn msg_send_isize(obj: *mut c_void, sel_name: &str) -> isize {
     let Ok(c_sel) = CString::new(sel_name) else {
         return 0;
     };
+    // Transmute objc_msgSend to an NSInteger-returning ABI signature before invoking.
     let sel = unsafe { sel_registerName(c_sel.as_ptr()) };
     let func: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
         unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { func(obj, sel) }
 }
 
+/// Sends a zero-argument Objective-C message returning a `double` (`f64`).
+///
+/// # Parameters
+/// * `obj` - Receiver Objective-C object pointer; null returns `0.0`.
+/// * `sel_name` - Objective-C selector name to dispatch.
+///
+/// # Returns
+/// 64-bit floating-point result from the Objective-C method, or `0.0` on null receiver.
 #[cfg(target_os = "macos")]
 unsafe fn msg_send_f64(obj: *mut c_void, sel_name: &str) -> f64 {
     if obj.is_null() {
@@ -407,12 +507,20 @@ unsafe fn msg_send_f64(obj: *mut c_void, sel_name: &str) -> f64 {
     let Ok(c_sel) = CString::new(sel_name) else {
         return 0.0;
     };
+    // Transmute objc_msgSend to an f64-returning ABI signature (uses FP return register).
     let sel = unsafe { sel_registerName(c_sel.as_ptr()) };
     let func: unsafe extern "C" fn(*mut c_void, *mut c_void) -> f64 =
         unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { func(obj, sel) }
 }
 
+/// Converts an Objective-C `NSString` pointer into an owned Rust `String` via `UTF8String`.
+///
+/// # Parameters
+/// * `ns_str` - Pointer to an Objective-C `NSString` instance, or null.
+///
+/// # Returns
+/// `Some(String)` when the `NSString` is non-null and non-empty, otherwise `None`.
 #[cfg(target_os = "macos")]
 unsafe fn nsstring_to_rust(ns_str: *mut c_void) -> Option<String> {
     if ns_str.is_null() {
@@ -432,6 +540,11 @@ unsafe fn nsstring_to_rust(ns_str: *mut c_void) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Queries macOS `CoreWLAN` (`CWWiFiClient` / `CWInterface`) via the Objective-C runtime for live
+/// Wi-Fi radio state, PHY rate, signal metrics, channel, and security metadata.
+///
+/// # Returns
+/// Populated [`WifiInfo`] with defaults filled for fields unavailable or redacted by macOS.
 #[cfg(target_os = "macos")]
 fn query_corewlan_wifi() -> WifiInfo {
     let mut info = WifiInfo {
@@ -443,6 +556,8 @@ fn query_corewlan_wifi() -> WifiInfo {
         ..Default::default()
     };
 
+    // Execute all Objective-C CoreWLAN queries inside a scoped autorelease pool so temporary
+    // NSString and CWChannel objects are reclaimed immediately on exit.
     unsafe {
         let pool = objc_autoreleasePoolPush();
         let cls_name = CString::new("CWWiFiClient").unwrap();
@@ -473,6 +588,7 @@ fn query_corewlan_wifi() -> WifiInfo {
                 info.country_code = nsstring_to_rust(msg_send_ptr(iface, "countryCode"));
                 info.hardware_mac = nsstring_to_rust(msg_send_ptr(iface, "hardwareAddress"));
 
+                // Extract channel number, RF band, and channel width from the active CWChannel.
                 let chan = msg_send_ptr(iface, "wlanChannel");
                 if !chan.is_null() {
                     info.channel_number = msg_send_isize(chan, "channelNumber") as i64;
@@ -492,12 +608,22 @@ fn query_corewlan_wifi() -> WifiInfo {
     info
 }
 
+/// Non-macOS stub for `query_corewlan_wifi`.
+///
+/// # Returns
+/// Default empty [`WifiInfo`] because `CoreWLAN` is macOS-only.
 #[cfg(not(target_os = "macos"))]
 fn query_corewlan_wifi() -> WifiInfo {
     WifiInfo::default()
 }
 
 /// Translates a `CoreWLAN` `CWPHYMode` integer code into a readable 802.11 / Wi-Fi standard label.
+///
+/// # Parameters
+/// * `code` - Raw `CWPHYMode` enum integer returned by `CWInterface.activePHYMode`.
+///
+/// # Returns
+/// Static 802.11 / Wi-Fi generation string, or `"None"` for unknown/inactive codes.
 pub fn format_phy_mode(code: i64) -> &'static str {
     match code {
         1 => "802.11a",
@@ -512,6 +638,12 @@ pub fn format_phy_mode(code: i64) -> &'static str {
 }
 
 /// Translates a `CoreWLAN` `CWChannelBand` integer code into a frequency band label.
+///
+/// # Parameters
+/// * `code` - Raw `CWChannelBand` enum integer returned by `CWChannel.channelBand`.
+///
+/// # Returns
+/// Static frequency band string (`"2.4 GHz"`, `"5 GHz"`, `"6 GHz"`), or `"—"` if unknown.
 pub fn format_channel_band(code: i64) -> &'static str {
     match code {
         1 => "2.4 GHz",
@@ -522,6 +654,12 @@ pub fn format_channel_band(code: i64) -> &'static str {
 }
 
 /// Translates a `CoreWLAN` `CWChannelWidth` integer code into a channel width label.
+///
+/// # Parameters
+/// * `code` - Raw `CWChannelWidth` enum integer returned by `CWChannel.channelWidth`.
+///
+/// # Returns
+/// Static channel width string (`"20 MHz"` through `"320 MHz"`), or `"—"` if unknown.
 pub fn format_channel_width(code: i64) -> &'static str {
     match code {
         1 => "20 MHz",
@@ -534,6 +672,12 @@ pub fn format_channel_width(code: i64) -> &'static str {
 }
 
 /// Translates a `CoreWLAN` `CWSecurity` integer code into a Wi-Fi security label.
+///
+/// # Parameters
+/// * `code` - Raw `CWSecurity` enum integer returned by `CWInterface.security`.
+///
+/// # Returns
+/// Static security protocol name (e.g. `"WPA3 Personal"`), or `"Unknown"` for unrecognized codes.
 pub fn format_cw_security(code: i64) -> &'static str {
     match code {
         0 => "Open (None)",
@@ -557,6 +701,12 @@ pub fn format_cw_security(code: i64) -> &'static str {
 }
 
 /// Formats a network speed given in Mbps into `Gbps`, `Mbps`, or `Kbps`.
+///
+/// # Parameters
+/// * `mbps` - Network speed or throughput in megabits per second (Mbps).
+///
+/// # Returns
+/// Human-readable speed string scaled to the most appropriate unit.
 pub fn format_mbps(mbps: f64) -> String {
     if mbps >= 1000.0 {
         format!("{:.2} Gbps", mbps / 1000.0)
@@ -571,8 +721,14 @@ pub fn format_mbps(mbps: f64) -> String {
     }
 }
 
+/// Enumerates all BSD network interfaces via `libc::getifaddrs`, merging IPv4/IPv6 addresses,
+/// hardware MAC addresses, link flags, and cumulative traffic counters per interface name.
+///
+/// # Returns
+/// Unsorted vector of [`NetworkInterfaceInfo`] structs for every active or configured BSD interface.
 #[cfg(target_os = "macos")]
 fn query_interfaces() -> Vec<NetworkInterfaceInfo> {
+    // Request the kernel's linked list of interface address records via BSD getifaddrs.
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
         return Vec::new();
@@ -581,6 +737,7 @@ fn query_interfaces() -> Vec<NetworkInterfaceInfo> {
     let mut map: HashMap<String, NetworkInterfaceInfo> = HashMap::new();
     let mut cur = ifap;
 
+    // Walk every linked ifaddrs node and merge multiple address families by interface name.
     while !cur.is_null() {
         let ifa = unsafe { &*cur };
         if !ifa.ifa_name.is_null() {
@@ -607,6 +764,7 @@ fn query_interfaces() -> Vec<NetworkInterfaceInfo> {
                 let sa = unsafe { &*ifa.ifa_addr };
                 match sa.sa_family as i32 {
                     libc::AF_INET => {
+                        // Decode IPv4 address and optional CIDR prefix length from the netmask.
                         let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
                         let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                         let formatted = if !ifa.ifa_netmask.is_null() {
@@ -622,6 +780,7 @@ fn query_interfaces() -> Vec<NetworkInterfaceInfo> {
                         }
                     }
                     libc::AF_INET6 => {
+                        // Decode IPv6 address from sockaddr_in6.
                         let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
                         let ip6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                         let s = ip6.to_string();
@@ -630,6 +789,7 @@ fn query_interfaces() -> Vec<NetworkInterfaceInfo> {
                         }
                     }
                     libc::AF_LINK => {
+                        // Extract 6-byte Ethernet/Wi-Fi MAC from sockaddr_dl after the name bytes.
                         let sdl = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_dl) };
                         let alen = sdl.sdl_alen as usize;
                         let nlen = sdl.sdl_nlen as usize;
@@ -649,6 +809,7 @@ fn query_interfaces() -> Vec<NetworkInterfaceInfo> {
                                 ));
                             }
                         }
+                        // Read link MTU, nominal baud rate, and cumulative byte/packet/error counters.
                         if !ifa.ifa_data.is_null() {
                             let data = unsafe { &*(ifa.ifa_data as *const libc::if_data) };
                             entry.mtu = data.ifi_mtu;
@@ -668,15 +829,28 @@ fn query_interfaces() -> Vec<NetworkInterfaceInfo> {
         cur = ifa.ifa_next;
     }
 
+    // Release the kernel-allocated ifaddrs linked list before returning.
     unsafe { libc::freeifaddrs(ifap) };
     map.into_values().collect()
 }
 
+/// Non-macOS stub for `query_interfaces`.
+///
+/// # Returns
+/// Empty vector because macOS `sockaddr_dl` / `if_data` layouts are macOS-specific.
 #[cfg(not(target_os = "macos"))]
 fn query_interfaces() -> Vec<NetworkInterfaceInfo> {
     Vec::new()
 }
 
+/// Maps a BSD interface name prefix and loopback flag to a human-readable interface category.
+///
+/// # Parameters
+/// * `name` - BSD interface name (for example, `"en0"`, `"utun2"`, `"awdl0"`).
+/// * `is_loopback` - Whether `IFF_LOOPBACK` was set on the interface flags.
+///
+/// # Returns
+/// Descriptive category label for UI display.
 fn classify_interface_kind(name: &str, is_loopback: bool) -> String {
     if is_loopback || name.starts_with("lo") {
         "Loopback".to_string()
@@ -697,6 +871,11 @@ fn classify_interface_kind(name: &str, is_loopback: bool) -> String {
     }
 }
 
+/// Queries the default IPv4 route via `route -n get default` and DNS resolver settings via
+/// `scutil --dns`, falling back to `/etc/resolv.conf` if `scutil` yields no nameservers.
+///
+/// # Returns
+/// Populated [`RouteDnsInfo`] with deduplicated DNS servers and search domains.
 fn query_route_and_dns() -> RouteDnsInfo {
     let mut info = RouteDnsInfo::default();
 
@@ -746,6 +925,7 @@ fn query_route_and_dns() -> RouteDnsInfo {
         }
     }
 
+    // Fallback: parse /etc/resolv.conf when scutil returns no active DNS resolvers.
     if info.dns_servers.is_empty() {
         if let Ok(contents) = std::fs::read_to_string("/etc/resolv.conf") {
             for line in contents.lines() {
@@ -774,6 +954,7 @@ fn query_route_and_dns() -> RouteDnsInfo {
 mod tests {
     use super::*;
 
+    /// Verifies that `NetworkCollector` enumerates interfaces and samples Wi-Fi without crashing.
     #[test]
     fn network_collector_reads_interfaces_and_wifi_safely() {
         let mut collector = NetworkCollector::new(16);
@@ -785,6 +966,7 @@ mod tests {
         assert_eq!(snap.wifi_history.len(), 1);
     }
 
+    /// Verifies CoreWLAN enum formatting helpers and Mbps/Gbps unit scaling.
     #[test]
     fn wireless_formatters() {
         assert_eq!(format_phy_mode(7), "802.11be (Wi-Fi 7)");

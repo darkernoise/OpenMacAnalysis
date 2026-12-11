@@ -28,12 +28,22 @@ use super::processes::{ProcessNode, ProcessSnapshot};
 use super::sysinfo::{DeviceNode, SystemInfoSnapshot};
 
 /// Redacts sensitive network identifiers in a live [`SystemSnapshot`].
+///
+/// # Parameters
+///
+/// - `snap`: Mutable reference to the live [`SystemSnapshot`] to sanitize in place.
 pub fn redact_system_snapshot(snap: &mut SystemSnapshot) {
     redact_network_snapshot(&mut snap.network);
 }
 
 /// Redacts all sensitive wireless, IP, gateway, DNS, and MAC fields in a [`NetworkSnapshot`].
+///
+/// # Parameters
+///
+/// - `net`: Mutable reference to the [`NetworkSnapshot`] whose identifiers will be replaced
+///   with deterministic documentation placeholders (RFC 5737 / RFC 3849 / locally administered MACs).
 pub fn redact_network_snapshot(net: &mut NetworkSnapshot) {
+    // Replace Wi-Fi SSID, hardware MAC, and regulatory country code while preserving radio metrics.
     if net.wifi.ssid.is_some() || net.wifi.connected {
         net.wifi.ssid = Some("Wi-Fi-Network [REDACTED]".to_string());
     }
@@ -44,6 +54,7 @@ pub fn redact_network_snapshot(net: &mut NetworkSnapshot) {
         net.wifi.country_code = Some("--".to_string());
     }
 
+    // Replace default gateway, DNS servers, and search domains with RFC 5737 documentation addresses.
     if net.route_dns.default_gateway.is_some() {
         net.route_dns.default_gateway = Some("192.0.2.1".to_string());
     }
@@ -54,6 +65,7 @@ pub fn redact_network_snapshot(net: &mut NetworkSnapshot) {
         net.route_dns.search_domains = vec!["example.local".to_string()];
     }
 
+    // Deterministically rewrite per-interface MAC, IPv4, and IPv6 addresses while keeping loopbacks intact.
     for (idx, iface) in net.interfaces.iter_mut().enumerate() {
         if iface.mac_address.is_some() {
             iface.mac_address = Some(format!("02:00:00:00:00:{:02x}", (idx + 1) & 0xFF));
@@ -78,17 +90,30 @@ pub fn redact_network_snapshot(net: &mut NetworkSnapshot) {
 }
 
 /// Redacts serial numbers, hardware UUIDs, hostnames, and sensitive IOKit device/USB properties.
+///
+/// # Parameters
+///
+/// - `info`: Mutable reference to the [`SystemInfoSnapshot`] to sanitize in place.
 pub fn redact_sysinfo_snapshot(info: &mut SystemInfoSnapshot) {
+    // Mask top-level machine identifiers with fixed placeholder values.
     info.details.hostname = "mac-apple-silicon.local".to_string();
     info.details.serial_number = Some("[REDACTED]".to_string());
     info.details.hardware_uuid = Some("00000000-0000-0000-0000-000000000000".to_string());
 
+    // Recursively scrub all three IORegistry hardware/device trees.
     redact_device_node(&mut info.system_devices);
     redact_device_node(&mut info.hardware_device_tree);
     redact_device_node(&mut info.usb_devices);
 }
 
+/// Recursively redacts sensitive property values and subtitles across an IOKit `DeviceNode` tree.
+///
+/// # Parameters
+///
+/// - `node`: Mutable reference to the current `DeviceNode` whose properties, subtitle, and
+///   descendant nodes will be scrubbed in place.
 fn redact_device_node(node: &mut DeviceNode) {
+    // Mask any property whose key name implies a hardware/network identifier or whose value matches UUID/MAC syntax.
     for (k, v) in &mut node.properties {
         let kl = k.to_lowercase();
         let sensitive_key = kl.contains("serial")
@@ -122,13 +147,23 @@ fn redact_device_node(node: &mut DeviceNode) {
 }
 
 /// Redacts non-system local usernames and `/Users/<name>/` home directory paths in a [`ProcessSnapshot`].
+///
+/// # Parameters
+///
+/// - `snap`: Mutable reference to the [`ProcessSnapshot`] whose process tree will be scrubbed in place.
 pub fn redact_process_snapshot(snap: &mut ProcessSnapshot) {
     for root in &mut snap.roots {
         redact_process_node(root);
     }
 }
 
+/// Recursively scrubs non-system usernames and user home paths from a `ProcessNode` subtree.
+///
+/// # Parameters
+///
+/// - `node`: Mutable reference to the current `ProcessNode` and its descendant processes.
 fn redact_process_node(node: &mut ProcessNode) {
+    // Preserve `root` and underscore-prefixed macOS daemon accounts while masking human usernames.
     if node.info.user != "root" && !node.info.user.starts_with('_') {
         node.info.user = "user".to_string();
     }
@@ -140,6 +175,16 @@ fn redact_process_node(node: &mut ProcessNode) {
     }
 }
 
+/// Replaces the username segment in a `/Users/<name>` path with `"user"`.
+///
+/// # Parameters
+///
+/// - `path`: Filesystem path string to inspect and sanitize.
+///
+/// # Returns
+///
+/// A new `String` with `/Users/<name>` rewritten to `/Users/user`, or an unchanged copy
+/// if `path` does not reside under `/Users/`.
 fn redact_home_path(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("/Users/") {
         if let Some((_, tail)) = rest.split_once('/') {
@@ -150,6 +195,16 @@ fn redact_home_path(path: &str) -> String {
     path.to_string()
 }
 
+/// Heuristically checks whether a property string matches a UUID or 6-byte MAC address pattern.
+///
+/// # Parameters
+///
+/// - `val`: Property value string to test.
+///
+/// # Returns
+///
+/// `true` if `val` resembles a canonical 36-character UUID or 17-character colon-delimited MAC address,
+/// otherwise `false`.
 fn looks_like_sensitive_value(val: &str) -> bool {
     let trimmed = val.trim();
     // Standard 36-char UUID format (8-4-4-4-12 hex).
@@ -172,6 +227,7 @@ fn looks_like_sensitive_value(val: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Verifies `/Users/<name>/` path scrubbing and UUID/MAC value sensitivity detection.
     #[test]
     fn redacts_home_paths_and_sensitive_patterns() {
         assert_eq!(

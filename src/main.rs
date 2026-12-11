@@ -17,7 +17,7 @@
 //! OpenMacAnalysis — Native Apple Silicon macOS telemetry and system analysis suite.
 //!
 //! Launches the `eframe`/`egui` (`wgpu` Metal-backed) desktop window and hands
-//! control to [`ui::OpenMacApp`], which presents live System Usage, System
+//! control to `ui::OpenMacApp`, which presents live System Usage, System
 //! Information (IOKit device and USB trees), Network (CoreWLAN & BSD
 //! interface), and Processes (dependency tree & diagnostics) views.
 //!
@@ -27,18 +27,26 @@
 //! - `--capture-screenshots <dir>`: Captures redacted PNG screenshots of all
 //!   four tabs into `<dir>` and exits automatically.
 
+/// Native macOS telemetry collectors, snapshots, and privacy redaction helpers.
 mod metrics;
+/// Desktop user interface views, styling, and application state machine.
 mod ui;
 
 use std::path::PathBuf;
 
 use eframe::egui;
 
-/// Application entry point configuring the native macOS desktop viewport.
+/// Application entry point configuring CLI launch options and the native macOS desktop viewport.
+///
+/// # Returns
+///
+/// Returns `Ok(())` when the native window event loop exits cleanly, or an
+/// `eframe::Error` if graphics/window initialization fails.
 fn main() -> eframe::Result {
     let mut redact = false;
     let mut capture_dir: Option<PathBuf> = None;
 
+    // Parse optional CLI flags; automated screenshot capture always enables redaction.
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -58,6 +66,7 @@ fn main() -> eframe::Result {
         capture_dir,
     };
 
+    // Configure initial and minimum window dimensions in logical screen points.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OpenMacAnalysis")
@@ -66,6 +75,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    // Hand off lifecycle and rendering control to the native eframe event loop.
     eframe::run_native(
         "OpenMacAnalysis",
         options,

@@ -33,14 +33,20 @@ use super::iokit::{
 };
 use super::{SystemSnapshot, format_ram_bytes};
 
+/// Maximum recursion depth (in tree levels) permitted when walking an IOKit registry plane.
 const MAX_TREE_DEPTH: usize = 32;
+/// Maximum number of IOKit properties (key-value entry count) extracted per device node.
 const MAX_PROPS_PER_NODE: usize = 48;
 
+/// C ABI-compatible mirror of BSD `struct timeval` used to decode `kern.boottime`.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct Timeval {
+    /// Whole seconds elapsed since the Unix epoch (`1970-01-01T00:00:00Z`).
     tv_sec: i64,
+    /// Fractional microseconds within the second (`0..1_000_000` us).
     tv_usec: i32,
+    /// Explicit 4-byte trailing padding matching 64-bit Darwin `struct timeval` layout.
     _pad: i32,
 }
 
@@ -71,7 +77,7 @@ pub struct SystemDetails {
     pub kernel_release: String,
     /// Local network hostname from `kern.hostname`.
     pub hostname: String,
-    /// Unix epoch timestamp of system boot from `kern.boottime`.
+    /// Unix epoch timestamp of system boot in seconds from `kern.boottime`.
     pub boot_time_epoch_secs: Option<u64>,
     /// Virtual memory page size in bytes (`hw.pagesize`).
     pub page_size_bytes: u64,
@@ -83,6 +89,10 @@ pub struct SystemDetails {
 
 impl SystemDetails {
     /// Computes live system uptime in seconds relative to `boot_time_epoch_secs`.
+    ///
+    /// # Returns
+    /// Elapsed seconds since boot, or `None` if boot time is unavailable or the system clock
+    /// predates the Unix epoch.
     pub fn uptime_secs(&self) -> Option<u64> {
         let boot = self.boot_time_epoch_secs?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
@@ -105,17 +115,23 @@ pub struct DeviceNode {
     pub properties: Vec<(String, String)>,
     /// Direct child nodes in the registry tree.
     pub children: Vec<DeviceNode>,
-    /// Cached total number of descendant nodes beneath this node.
+    /// Cached total count of descendant nodes beneath this node.
     pub total_descendants: usize,
 }
 
 impl DeviceNode {
     /// Returns total node count in this subtree, including `self`.
+    ///
+    /// # Returns
+    /// Total number of nodes (count) in the subtree rooted at this node.
     pub fn count_nodes(&self) -> usize {
         1 + self.total_descendants
     }
 
     /// Recursively recomputes [`DeviceNode::total_descendants`] across the subtree.
+    ///
+    /// # Returns
+    /// Updated total count of descendant nodes beneath this node (excluding `self`).
     pub fn recompute_descendants(&mut self) -> usize {
         let mut total = 0usize;
         for child in &mut self.children {
@@ -126,6 +142,12 @@ impl DeviceNode {
     }
 
     /// Returns `true` if this node or any descendant matches `needle_lower`.
+    ///
+    /// # Parameters
+    /// * `needle_lower` - Pre-lowercased substring query; an empty string matches all nodes.
+    ///
+    /// # Returns
+    /// `true` when this node or any node in its subtree matches the filter, otherwise `false`.
     pub fn matches_filter(&self, needle_lower: &str) -> bool {
         if needle_lower.is_empty() {
             return true;
@@ -137,6 +159,12 @@ impl DeviceNode {
     }
 
     /// Returns `true` if this node's name, class, subtitle, or properties match `needle_lower`.
+    ///
+    /// # Parameters
+    /// * `needle_lower` - Pre-lowercased substring query; an empty string always matches.
+    ///
+    /// # Returns
+    /// `true` when any searchable field on this node contains `needle_lower`, otherwise `false`.
     pub fn self_matches_filter(&self, needle_lower: &str) -> bool {
         if needle_lower.is_empty() {
             return true;
@@ -156,7 +184,13 @@ impl DeviceNode {
         })
     }
 
-    /// Searches this subtree for a node matching `id`.
+    /// Searches this subtree depth-first for a node matching `id`.
+    ///
+    /// # Parameters
+    /// * `id` - IOKit registry entry ID to locate.
+    ///
+    /// # Returns
+    /// Shared reference to the first matching [`DeviceNode`], or `None` if not present.
     pub fn find_by_id(&self, id: u64) -> Option<&DeviceNode> {
         if self.id == id {
             return Some(self);
@@ -185,6 +219,12 @@ pub struct SystemInfoSnapshot {
 
 impl SystemInfoSnapshot {
     /// Scans macOS `sysctl` and IOKit planes to construct a fresh [`SystemInfoSnapshot`].
+    ///
+    /// # Parameters
+    /// * `live` - Live telemetry snapshot supplying CPU cluster, Metal GPU, and unified memory metadata.
+    ///
+    /// # Returns
+    /// Newly collected [`SystemInfoSnapshot`] containing system metadata and all three device trees.
     pub fn collect(live: &SystemSnapshot) -> Self {
         let details = collect_system_details(live);
         let system_devices = collect_iokit_tree("IOService");
@@ -200,12 +240,22 @@ impl SystemInfoSnapshot {
     }
 }
 
+/// Collects hardware, OS, kernel, and platform identity metadata from `sysctl`, live telemetry,
+/// `IOPlatformExpertDevice`, and an optional `system_profiler` fallback.
+///
+/// # Parameters
+/// * `live` - Current live system snapshot providing CPU brand/clusters, GPU model/cores, and RAM size.
+///
+/// # Returns
+/// Populated [`SystemDetails`] structure for the local Mac.
 fn collect_system_details(live: &SystemSnapshot) -> SystemDetails {
+    // Query core hardware identification strings via BSD sysctl.
     let model_identifier = sysctl_string("hw.model").unwrap_or_else(|| "Mac".to_string());
     let board_target = sysctl_string("hw.targettype");
     let chip = live.cpu.brand.clone();
     let architecture = sysctl_string("hw.machine").unwrap_or_else(|| "arm64".to_string());
 
+    // Format CPU core/cluster breakdown, GPU model/core count, and total unified memory.
     let cluster_desc: Vec<String> = live
         .cpu
         .clusters
@@ -221,6 +271,7 @@ fn collect_system_details(live: &SystemSnapshot) -> SystemDetails {
     let gpu_summary = format!("{} ({}-Core Metal GPU)", live.gpu.model, live.gpu.core_count);
     let memory_total = format!("{} Unified Memory", format_ram_bytes(live.memory.total_bytes));
 
+    // Query OS version, Darwin kernel release, hostname, VM page size, and boot timestamp.
     let os_version = sysctl_string("kern.osproductversion").unwrap_or_else(|| "macOS".to_string());
     let os_build = sysctl_string("kern.osversion").unwrap_or_else(|| "Unknown".to_string());
     let kernel_release = sysctl_string("kern.osrelease")
@@ -232,6 +283,7 @@ fn collect_system_details(live: &SystemSnapshot) -> SystemDetails {
     let boot_time_epoch_secs = sysctl_bytes::<Timeval>("kern.boottime")
         .and_then(|tv| if tv.tv_sec > 0 { Some(tv.tv_sec as u64) } else { None });
 
+    // Read marketing model, serial number, and hardware UUID from IOKit's IOPlatformExpertDevice.
     let (mut model_name, mut serial_number, mut hardware_uuid) = query_platform_expert_identity();
 
     // Optional one-time fallback via system_profiler if IOKit platform properties are empty.
@@ -269,6 +321,11 @@ fn collect_system_details(live: &SystemSnapshot) -> SystemDetails {
     }
 }
 
+/// Queries IOKit's `IOPlatformExpertDevice` service for model name, serial number, and hardware UUID.
+///
+/// # Returns
+/// Tuple of `(model_name, serial_number, hardware_uuid)` where each field is `Some` if present in
+/// the IOKit property dictionary.
 #[cfg(target_os = "macos")]
 fn query_platform_expert_identity() -> (Option<String>, Option<String>, Option<String>) {
     let entries = matching_service_entries("IOPlatformExpertDevice");
@@ -284,11 +341,20 @@ fn query_platform_expert_identity() -> (Option<String>, Option<String>, Option<S
     (None, None, None)
 }
 
+/// Non-macOS stub for `query_platform_expert_identity`.
+///
+/// # Returns
+/// `(None, None, None)` because IOKit is unavailable on non-macOS targets.
 #[cfg(not(target_os = "macos"))]
 fn query_platform_expert_identity() -> (Option<String>, Option<String>, Option<String>) {
     (None, None, None)
 }
 
+/// Invokes `system_profiler SPHardwareDataType` as a fallback to parse hardware identity fields.
+///
+/// # Returns
+/// `Some((model_name, serial_number, hardware_uuid))` if at least one field was parsed from
+/// stdout, or `None` if the command failed or produced no matching lines.
 fn query_system_profiler_hardware() -> Option<(Option<String>, Option<String>, Option<String>)> {
     let output = Command::new("system_profiler")
         .arg("SPHardwareDataType")
@@ -297,6 +363,8 @@ fn query_system_profiler_hardware() -> Option<(Option<String>, Option<String>, O
     if !output.status.success() {
         return None;
     }
+
+    // Parse key-value hardware lines emitted by system_profiler.
     let text = String::from_utf8_lossy(&output.stdout);
     let mut model = None;
     let mut serial = None;
@@ -327,8 +395,17 @@ fn query_system_profiler_hardware() -> Option<(Option<String>, Option<String>, O
     }
 }
 
+/// Walks a complete IOKit registry plane starting from the registry root entry.
+///
+/// # Parameters
+/// * `plane` - IOKit registry plane name (for example, `"IOService"`, `"IODeviceTree"`, or `"IOUSB"`).
+///
+/// # Returns
+/// Root [`DeviceNode`] with recursively populated children and computed descendant counts, or a
+/// placeholder error node if the IOKit root cannot be opened.
 #[cfg(target_os = "macos")]
 fn collect_iokit_tree(plane: &str) -> DeviceNode {
+    // Open the IOKit registry root; return a diagnostic placeholder node if unavailable.
     let Some(root) = root_entry() else {
         return DeviceNode {
             id: 0,
@@ -341,12 +418,20 @@ fn collect_iokit_tree(plane: &str) -> DeviceNode {
         };
     };
 
+    // Perform depth-limited DFS traversal with cycle tracking, then populate subtree counts.
     let mut path_visited = HashSet::new();
     let mut tree = walk_entry(&root, plane, 0, &mut path_visited, false);
     tree.recompute_descendants();
     tree
 }
 
+/// Non-macOS stub for `collect_iokit_tree`.
+///
+/// # Parameters
+/// * `plane` - Requested IOKit plane name used to label the placeholder root node.
+///
+/// # Returns
+/// Empty root [`DeviceNode`] with zero children.
 #[cfg(not(target_os = "macos"))]
 fn collect_iokit_tree(plane: &str) -> DeviceNode {
     DeviceNode {
@@ -360,6 +445,12 @@ fn collect_iokit_tree(plane: &str) -> DeviceNode {
     }
 }
 
+/// Builds the dedicated USB hierarchy by combining the `IOUSB` plane with `AppleUSBHostController`
+/// subtrees from `IOService`.
+///
+/// # Returns
+/// Synthetic root [`DeviceNode`] named `"USB Device Tree"` containing sorted controllers, ports,
+/// hubs, and attached USB devices.
 #[cfg(target_os = "macos")]
 fn collect_usb_tree() -> DeviceNode {
     // 1. Walk the dedicated IOUSB plane (Root -> USB Host Controllers -> Hubs -> Connected Devices).
@@ -395,11 +486,16 @@ fn collect_usb_tree() -> DeviceNode {
         }
     }
 
+    // Sort top-level controllers deterministically by name and refresh descendant totals.
     usb_root.children.sort_by(|a, b| a.name.cmp(&b.name));
     usb_root.recompute_descendants();
     usb_root
 }
 
+/// Non-macOS stub for `collect_usb_tree`.
+///
+/// # Returns
+/// Empty placeholder `"USB Device Tree"` root [`DeviceNode`].
 #[cfg(not(target_os = "macos"))]
 fn collect_usb_tree() -> DeviceNode {
     DeviceNode {
@@ -413,6 +509,17 @@ fn collect_usb_tree() -> DeviceNode {
     }
 }
 
+/// Recursively traverses an IOKit registry entry and its children within a given plane.
+///
+/// # Parameters
+/// * `obj` - Owned IOKit registry entry handle to inspect.
+/// * `plane` - IOKit registry plane name along which child edges are queried.
+/// * `depth` - Current recursion depth (`0` at the root), bounded by `MAX_TREE_DEPTH`.
+/// * `path_visited` - Set of ancestor registry entry IDs along the active DFS path to prevent cycles.
+/// * `usb_mode` - When `true`, formats node subtitles using USB-specific metadata (`build_usb_subtitle`).
+///
+/// # Returns
+/// Populated [`DeviceNode`] for `obj` and all reachable descendants within `MAX_TREE_DEPTH`.
 #[cfg(target_os = "macos")]
 fn walk_entry(
     obj: &IoObject,
@@ -421,6 +528,7 @@ fn walk_entry(
     path_visited: &mut HashSet<u64>,
     usb_mode: bool,
 ) -> DeviceNode {
+    // Extract core registry identifiers and bounded property table for this entry.
     let raw = obj.raw();
     let id = entry_id(raw);
     let name = entry_name(raw);
@@ -433,6 +541,7 @@ fn walk_entry(
         build_device_subtitle(&properties)
     };
 
+    // Traverse children with depth limiting and path-scoped cycle detection (backtracking on exit).
     let mut children = Vec::new();
     if depth < MAX_TREE_DEPTH && (id == 0 || path_visited.insert(id)) {
         for child in entry_children(raw, plane) {
@@ -455,6 +564,10 @@ fn walk_entry(
     }
 }
 
+/// Recursively enriches a USB [`DeviceNode`] subtree with USB subtitles and friendly product names.
+///
+/// # Parameters
+/// * `node` - Root of the USB subtree to update in place.
 fn decorate_usb_subtree(node: &mut DeviceNode) {
     if let Some(sub) = build_usb_subtitle(&node.properties) {
         node.subtitle = Some(sub);
@@ -472,6 +585,13 @@ fn decorate_usb_subtree(node: &mut DeviceNode) {
     }
 }
 
+/// Builds a concise general-purpose device subtitle from up to two distinct identifying IOKit properties.
+///
+/// # Parameters
+/// * `props` - Extracted `(key, value)` IOKit property list for a single device node.
+///
+/// # Returns
+/// Formatted subtitle joined by `" · "`, or `None` if no identifying properties were present.
 fn build_device_subtitle(props: &[(String, String)]) -> Option<String> {
     let mut parts = Vec::new();
     for key in ["model", "USB Product Name", "Product", "device_type", "compatible"] {
@@ -492,21 +612,31 @@ fn build_device_subtitle(props: &[(String, String)]) -> Option<String> {
     }
 }
 
+/// Builds a USB-focused subtitle combining vendor name, `VID:PID`, negotiated link speed, and location ID.
+///
+/// # Parameters
+/// * `props` - Extracted `(key, value)` IOKit property list for a USB device or port node.
+///
+/// # Returns
+/// Formatted USB summary joined by `" · "`, or `None` if no USB descriptors were present.
 fn build_usb_subtitle(props: &[(String, String)]) -> Option<String> {
     let mut parts = Vec::new();
 
+    // Append human-readable USB vendor string when available.
     if let Some(vendor) = find_prop(props, "USB Vendor Name")
         .or_else(|| find_prop(props, "kUSBVendorString"))
     {
         parts.push(vendor.to_string());
     }
 
+    // Format numeric USB vendor and product IDs as lowercase 4-digit hex (VID:PID).
     let vid = find_prop(props, "idVendor").and_then(|s| s.parse::<u64>().ok());
     let pid = find_prop(props, "idProduct").and_then(|s| s.parse::<u64>().ok());
     if let (Some(v), Some(p)) = (vid, pid) {
         parts.push(format!("VID:PID {v:04x}:{p:04x}"));
     }
 
+    // Decode IOKit numeric USB speed enumeration into a link-rate label.
     if let Some(speed) = find_prop(props, "Device Speed")
         .or_else(|| find_prop(props, "USBSpeed"))
         .and_then(|s| s.parse::<i64>().ok())
@@ -514,6 +644,7 @@ fn build_usb_subtitle(props: &[(String, String)]) -> Option<String> {
         parts.push(format_usb_speed(speed).to_string());
     }
 
+    // Append 32-bit hexadecimal bus/port topology location ID when present.
     if let Some(loc) = find_prop(props, "locationID").and_then(|s| s.parse::<u64>().ok()) {
         parts.push(format!("@0x{loc:08x}"));
     }
@@ -525,6 +656,14 @@ fn build_usb_subtitle(props: &[(String, String)]) -> Option<String> {
     }
 }
 
+/// Looks up the first property value matching an exact key in an extracted IOKit property slice.
+///
+/// # Parameters
+/// * `props` - Slice of `(key, value)` IOKit property pairs.
+/// * `key` - Exact case-sensitive property key to search for.
+///
+/// # Returns
+/// Borrowed value string slice if `key` is found, or `None`.
 fn find_prop<'a>(props: &'a [(String, String)], key: &str) -> Option<&'a str> {
     props
         .iter()
@@ -533,6 +672,12 @@ fn find_prop<'a>(props: &'a [(String, String)], key: &str) -> Option<&'a str> {
 }
 
 /// Translates an IOKit USB speed enum integer into a human-readable link speed label.
+///
+/// # Parameters
+/// * `code` - IOKit `kUSBDeviceSpeed*` enumeration code (`0` = Low Speed through `5` = SuperSpeed+ 20 Gbps).
+///
+/// # Returns
+/// Static descriptive label including the nominal link speed in Mbps or Gbps.
 pub fn format_usb_speed(code: i64) -> &'static str {
     match code {
         0 => "Low Speed (1.5 Mbps)",
@@ -546,6 +691,12 @@ pub fn format_usb_speed(code: i64) -> &'static str {
 }
 
 /// Formats a duration in seconds as a compact human-readable uptime string (e.g. `"2d 04h 12m"`).
+///
+/// # Parameters
+/// * `secs` - Elapsed uptime duration in whole seconds.
+///
+/// # Returns
+/// Human-readable uptime string formatted with days/hours/minutes or minutes/seconds.
 pub fn format_uptime(secs: u64) -> String {
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3_600;
@@ -564,6 +715,7 @@ mod tests {
     use super::*;
     use crate::metrics::TelemetryEngine;
 
+    /// Verifies live system metadata, IOKit device trees, and USB hierarchy collection on macOS.
     #[test]
     fn collects_system_details_device_tree_and_usb_tree() {
         let mut engine = TelemetryEngine::new(8);
@@ -583,6 +735,7 @@ mod tests {
         assert!(info.usb_devices.count_nodes() > 1);
     }
 
+    /// Verifies human-readable uptime and USB link speed formatting helpers.
     #[test]
     fn uptime_and_usb_speed_formatting() {
         assert_eq!(format_uptime(90_061), "1d 01h 01m");

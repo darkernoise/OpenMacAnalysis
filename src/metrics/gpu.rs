@@ -36,36 +36,50 @@ pub struct GpuSnapshot {
     pub model: String,
     /// Number of physical Apple Silicon GPU cores.
     pub core_count: usize,
-    /// Overall GPU device utilization percentage (`0.0..=100.0`).
+    /// Overall GPU device utilization percentage (`0.0..=100.0`, `%`).
     pub device_pct: f32,
-    /// Fragment/shader renderer utilization percentage (`0.0..=100.0`).
+    /// Fragment/shader renderer utilization percentage (`0.0..=100.0`, `%`).
     pub renderer_pct: f32,
-    /// Geometry/tiler stage utilization percentage (`0.0..=100.0`).
+    /// Geometry/tiler stage utilization percentage (`0.0..=100.0`, `%`).
     pub tiler_pct: f32,
-    /// Unified memory bytes currently in active use by the GPU.
+    /// Unified memory currently in active use by the GPU, in bytes.
     pub in_use_mem_bytes: u64,
-    /// Unified memory bytes allocated for GPU workloads.
+    /// Unified memory allocated for GPU workloads, in bytes.
     pub alloc_mem_bytes: u64,
     /// Whether live IOKit `PerformanceStatistics` were readable in this sample.
     pub telemetry_available: bool,
-    /// Rolling history of overall GPU device utilization percentages.
+    /// Rolling history of overall GPU device utilization percentages (`0.0..=100.0`, `%`).
     pub history_device_pct: VecDeque<f32>,
 }
 
 /// Stateful collector for Apple Silicon GPU utilization and core metadata.
 pub struct GpuCollector {
+    /// Cached GPU model name discovered from `IOAccelerator`, `system_profiler`, or CPU brand fallback.
     cached_model: String,
+    /// Cached physical GPU core count (number of cores).
     cached_core_count: usize,
+    /// Rolling ring buffer of overall GPU device utilization percentages (`0.0..=100.0`, `%`).
     history_device_pct: VecDeque<f32>,
+    /// Maximum number of samples retained in `history_device_pct`.
     max_history: usize,
 }
 
 impl GpuCollector {
+    /// Creates a new `GpuCollector` and discovers static GPU model and core-count metadata.
+    ///
+    /// # Parameters
+    ///
+    /// - `max_history`: Maximum number of GPU device utilization samples retained in the rolling history buffer.
+    ///
+    /// # Returns
+    ///
+    /// An initialized `GpuCollector` with cached GPU model name and core count.
     pub fn new(max_history: usize) -> Self {
         let mut model = sysctl_string("machdep.cpu.brand_string")
             .unwrap_or_else(|| "Apple Silicon GPU".to_string());
         let mut core_count: usize = 0;
 
+        // Primary discovery via IOKit `IOAccelerator` registry properties.
         if let Some(raw) = query_iokit_gpu() {
             if let Some(m) = raw.model {
                 model = m;
@@ -100,6 +114,12 @@ impl GpuCollector {
         }
     }
 
+    /// Samples live GPU utilization and memory statistics from IOKit and updates rolling history.
+    ///
+    /// # Returns
+    ///
+    /// A [`GpuSnapshot`] containing current stage percentages, unified GPU memory usage,
+    /// availability flag, and updated utilization history.
     pub fn sample(&mut self) -> GpuSnapshot {
         let raw = query_iokit_gpu();
 
@@ -110,6 +130,7 @@ impl GpuCollector {
         let mut alloc_mem_bytes = 0u64;
         let mut telemetry_available = false;
 
+        // Refresh cached metadata if exposed and clamp live utilization stages to `0.0..=100.0`.
         if let Some(r) = raw {
             if let Some(m) = r.model {
                 self.cached_model = m;
@@ -145,28 +166,52 @@ impl GpuCollector {
     }
 }
 
+/// Appends a sample to a bounded FIFO ring buffer, evicting the oldest element when full.
+///
+/// # Parameters
+///
+/// - `ring`: Mutable reference to the rolling sample queue.
+/// - `val`: New sample value to push (percentage, `0.0..=100.0`).
+/// - `max_len`: Maximum number of elements allowed in `ring`.
 fn push_ring(ring: &mut VecDeque<f32>, val: f32, max_len: usize) {
+    // Evict the oldest sample before pushing so the queue length stays bounded by `max_len`.
     if ring.len() >= max_len {
         ring.pop_front();
     }
     ring.push_back(val);
 }
 
+/// Raw GPU metadata and performance counter reading extracted from an `IOAccelerator` entry.
 struct RawGpuTelemetry {
+    /// Optional GPU model string from the `model` IORegistry property.
     model: Option<String>,
+    /// Optional physical GPU core count from the `gpu-core-count` IORegistry property.
     core_count: Option<usize>,
+    /// Whether at least one utilization metric was present in `PerformanceStatistics`.
     has_perf_stats: bool,
+    /// Raw device utilization percentage (`0.0..=100.0`, `%`).
     device_pct: f32,
+    /// Raw renderer/shader stage utilization percentage (`0.0..=100.0`, `%`).
     renderer_pct: f32,
+    /// Raw tiler/geometry stage utilization percentage (`0.0..=100.0`, `%`).
     tiler_pct: f32,
+    /// Unified memory currently in active GPU use, in bytes.
     in_use_mem_bytes: u64,
+    /// Unified memory allocated for GPU workloads, in bytes.
     alloc_mem_bytes: u64,
 }
 
+/// Queries IOKit `IOAccelerator` services for Apple Silicon GPU metadata and live `PerformanceStatistics`.
+///
+/// # Returns
+///
+/// `Some(RawGpuTelemetry)` for the most informative matched accelerator service, or `None`
+/// if no accelerator exposed usable properties.
 #[cfg(target_os = "macos")]
 fn query_iokit_gpu() -> Option<RawGpuTelemetry> {
     let mut found: Option<RawGpuTelemetry> = None;
 
+    // Traverse all registered `IOAccelerator` entries and select the richest candidate.
     visit_matching_services("IOAccelerator", |props| {
         let model = dict_get_string(props, "model");
         let core_count = dict_get_i64(props, "gpu-core-count")
@@ -179,6 +224,7 @@ fn query_iokit_gpu() -> Option<RawGpuTelemetry> {
         let mut in_use_mem_bytes = 0u64;
         let mut alloc_mem_bytes = 0u64;
 
+        // Extract live utilization percentages and unified GPU memory counters when available.
         if let Some(perf) = dict_get_dict(props, "PerformanceStatistics") {
             let dev = dict_get_i64(perf, "Device Utilization %");
             let ren = dict_get_i64(perf, "Renderer Utilization %");
@@ -223,12 +269,24 @@ fn query_iokit_gpu() -> Option<RawGpuTelemetry> {
     found
 }
 
+/// Stub IOKit GPU query for non-macOS compilation targets.
+///
+/// # Returns
+///
+/// Always returns `None` on non-macOS targets.
 #[cfg(not(target_os = "macos"))]
 fn query_iokit_gpu() -> Option<RawGpuTelemetry> {
     None
 }
 
+/// Fallback helper that invokes `system_profiler SPDisplaysDataType` to discover GPU model and core count.
+///
+/// # Returns
+///
+/// `Some((model, core_count))` if either field was parsed from stdout, or `None` if the command
+/// failed or produced no recognizable GPU metadata.
 fn query_system_profiler_gpu() -> Option<(Option<String>, Option<usize>)> {
+    // Spawn `system_profiler` once during collector initialization as a fallback path.
     let output = Command::new("system_profiler")
         .arg("SPDisplaysDataType")
         .output()
@@ -239,6 +297,7 @@ fn query_system_profiler_gpu() -> Option<(Option<String>, Option<usize>)> {
     let text = String::from_utf8_lossy(&output.stdout);
     let mut model = None;
     let mut cores = None;
+    // Parse indented `Chipset Model:` and `Total Number of Cores:` lines from text output.
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Chipset Model:") {

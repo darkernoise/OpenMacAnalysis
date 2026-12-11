@@ -40,22 +40,39 @@ pub enum ToolEvent {
     /// A single line of stdout or stderr output.
     Line(String),
     /// Process exited cleanly or with a non-zero status code.
-    Finished { exit_code: Option<i32>, cancelled: bool },
+    Finished {
+        /// Process exit status code, or `None` if terminated by a signal.
+        exit_code: Option<i32>,
+        /// `true` if cancellation was explicitly requested prior to completion.
+        cancelled: bool,
+    },
     /// Failed to launch the binary (for example, restricted environment or missing executable).
     Error(String),
 }
 
 /// Handle to a running asynchronous macOS diagnostic tool job.
 pub struct RunningToolJob {
+    /// Non-blocking channel receiver delivering [`ToolEvent`] messages from worker threads.
     rx: Receiver<ToolEvent>,
+    /// Shared atomic flag set when [`RunningToolJob::cancel`] is invoked.
     cancel_flag: Arc<AtomicBool>,
+    /// Mutex-guarded child OS PID (`u32`) while the subprocess is alive, or `None` after exit.
     child_pid: Arc<std::sync::Mutex<Option<u32>>>,
+    /// Monotonic start instant used to report elapsed job runtime in seconds.
     started_at: Instant,
 }
 
 impl RunningToolJob {
     /// Spawns `program` with `args` on a background thread, streaming stdout and stderr lines
     /// and invoking `on_update` whenever new output or completion arrives.
+    ///
+    /// # Parameters
+    /// * `program` - Absolute executable path to launch directly (without invoking a shell).
+    /// * `args` - Argument vector passed verbatim to `program`.
+    /// * `on_update` - Thread-safe notification callback invoked after each emitted [`ToolEvent`] (e.g. to wake the UI).
+    ///
+    /// # Returns
+    /// Active [`RunningToolJob`] handle for draining events, measuring elapsed time, or cancelling the subprocess.
     pub fn spawn<F>(program: &'static str, args: Vec<String>, on_update: F) -> Self
     where
         F: Fn() + Send + Sync + 'static,
@@ -69,6 +86,7 @@ impl RunningToolJob {
         let notify = Arc::new(on_update);
 
         thread::spawn(move || {
+            // Launch the target diagnostic binary directly with piped stdout/stderr and null stdin.
             let spawn_res = Command::new(program)
                 .args(&args)
                 .stdin(Stdio::null())
@@ -85,6 +103,7 @@ impl RunningToolJob {
                 }
             };
 
+            // Publish child PID so cancel() can send SIGTERM immediately if requested.
             if let Ok(mut guard) = pid_bg.lock() {
                 *guard = Some(child.id());
             }
@@ -92,6 +111,7 @@ impl RunningToolJob {
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
 
+            // Drain stderr concurrently on a helper thread to prevent pipe buffer deadlocks.
             let tx_err = tx.clone();
             let notify_err = notify.clone();
             let err_handle = stderr.map(|se| {
@@ -106,6 +126,7 @@ impl RunningToolJob {
                 })
             });
 
+            // Stream stdout line by line, checking the cancellation flag on each line.
             if let Some(so) = stdout {
                 let reader = BufReader::new(so);
                 for line in reader.lines().map_while(Result::ok) {
@@ -118,6 +139,7 @@ impl RunningToolJob {
                 }
             }
 
+            // Wait for stderr draining and child reaping, then clear PID and emit completion.
             if let Some(h) = err_handle {
                 let _ = h.join();
             }
@@ -143,6 +165,9 @@ impl RunningToolJob {
     }
 
     /// Drains all currently queued [`ToolEvent`] messages without blocking.
+    ///
+    /// # Returns
+    /// Chronologically ordered vector of pending [`ToolEvent`] items received since the last call.
     pub fn drain_events(&self) -> Vec<ToolEvent> {
         let mut out = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
@@ -154,6 +179,7 @@ impl RunningToolJob {
     /// Signals cancellation and terminates the underlying child process if still running.
     pub fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::Relaxed);
+        // Send POSIX SIGTERM to the live child PID so blocking tools (e.g. ping/traceroute) stop promptly.
         if let Ok(guard) = self.child_pid.lock() {
             if let Some(pid) = *guard {
                 unsafe {
@@ -164,18 +190,29 @@ impl RunningToolJob {
     }
 
     /// Returns elapsed runtime in seconds since this tool job was started.
+    ///
+    /// # Returns
+    /// Wall-clock elapsed time in seconds (`f32`).
     pub fn elapsed_secs(&self) -> f32 {
         self.started_at.elapsed().as_secs_f32()
     }
 }
 
 impl Drop for RunningToolJob {
+    /// Cancels and terminates any still-running background subprocess when the job handle is dropped.
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
 /// Validates a hostname, domain, or IP address argument before passing it to a CLI tool.
+///
+/// # Parameters
+/// * `raw` - Untrusted user-entered target string (hostname, IPv4, or IPv6 address).
+///
+/// # Returns
+/// `Ok(String)` containing the trimmed, safe target string, or `Err(&'static str)` describing
+/// why the input was rejected (empty, leading hyphen, too long, or disallowed characters).
 pub fn validate_host_input(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -201,24 +238,27 @@ pub fn validate_host_input(raw: &str) -> Result<String, &'static str> {
 pub struct PingStats {
     /// Ordered RTT latency samples in milliseconds.
     pub rtt_ms: Vec<f32>,
-    /// Transmitted packets reported by summary or counted from replies.
+    /// Transmitted packet count reported by summary or inferred from replies/timeouts.
     pub transmitted: u32,
-    /// Received replies.
+    /// Received ICMP echo reply count.
     pub received: u32,
     /// Packet loss percentage (`0.0..=100.0`).
     pub loss_pct: f32,
-    /// Minimum observed RTT in ms.
+    /// Minimum observed RTT in milliseconds.
     pub min_ms: f32,
-    /// Average observed RTT in ms.
+    /// Average observed RTT in milliseconds.
     pub avg_ms: f32,
-    /// Maximum observed RTT in ms.
+    /// Maximum observed RTT in milliseconds.
     pub max_ms: f32,
-    /// Mean absolute difference between consecutive RTT samples in ms.
+    /// Mean absolute difference between consecutive RTT samples in milliseconds.
     pub jitter_ms: f32,
 }
 
 impl PingStats {
     /// Parses a single `/sbin/ping` output line and updates latency/loss statistics.
+    ///
+    /// # Parameters
+    /// * `line` - Raw line emitted by `/sbin/ping` (echo reply, timeout notice, or packet summary).
     pub fn ingest_line(&mut self, line: &str) {
         if let Some(ms) = parse_ping_rtt_ms(line) {
             self.rtt_ms.push(ms);
@@ -249,7 +289,9 @@ impl PingStats {
         }
     }
 
+    /// Recomputes `loss_pct`, `min_ms`, `avg_ms`, `max_ms`, and `jitter_ms` from current counters and RTT samples.
     fn recompute(&mut self) {
+        // Compute packet loss percentage from transmitted vs. received packet totals.
         if self.transmitted > 0 {
             let lost = self.transmitted.saturating_sub(self.received);
             self.loss_pct = (lost as f32 / self.transmitted as f32 * 100.0).clamp(0.0, 100.0);
@@ -257,6 +299,7 @@ impl PingStats {
         if self.rtt_ms.is_empty() {
             return;
         }
+        // Scan collected RTT samples for min, max, and arithmetic mean.
         let mut min_v = f32::MAX;
         let mut max_v = 0.0f32;
         let mut sum = 0.0f32;
@@ -273,6 +316,7 @@ impl PingStats {
         self.max_ms = max_v;
         self.avg_ms = sum / self.rtt_ms.len() as f32;
 
+        // Compute jitter as the mean absolute difference between adjacent RTT samples.
         if self.rtt_ms.len() >= 2 {
             let mut diff_sum = 0.0f32;
             for pair in self.rtt_ms.windows(2) {
@@ -284,6 +328,12 @@ impl PingStats {
 }
 
 /// Extracts `time=XX.X ms` RTT latency in milliseconds from a macOS `ping` reply line.
+///
+/// # Parameters
+/// * `line` - Raw line of `/sbin/ping` output.
+///
+/// # Returns
+/// Parsed RTT latency in milliseconds (`f32`), or `None` if no valid `time=` token is present.
 pub fn parse_ping_rtt_ms(line: &str) -> Option<f32> {
     let idx = line.find("time=")?;
     let rest = &line[idx + 5..];
@@ -296,7 +346,7 @@ pub fn parse_ping_rtt_ms(line: &str) -> Option<f32> {
 pub struct DnsAnswerRecord {
     /// Queried owner name.
     pub name: String,
-    /// Record TTL in seconds.
+    /// Record TTL in seconds (string representation from `dig`).
     pub ttl: String,
     /// DNS class (`IN`).
     pub class: String,
@@ -320,10 +370,17 @@ pub struct DnsSummary {
 }
 
 /// Parses raw `/usr/bin/dig` lines into a structured [`DnsSummary`].
+///
+/// # Parameters
+/// * `lines` - Collected stdout lines produced by `/usr/bin/dig`.
+///
+/// # Returns
+/// [`DnsSummary`] containing response status, query duration (ms), answering server, and answer rows.
 pub fn parse_dig_output(lines: &[String]) -> DnsSummary {
     let mut summary = DnsSummary::default();
     let mut in_answer_section = false;
 
+    // Walk dig output lines with a lightweight section state machine for header, answers, and footer stats.
     for line in lines {
         let trimmed = line.trim();
         if trimmed.starts_with(";; ->>HEADER<<-") {
@@ -355,6 +412,7 @@ pub fn parse_dig_output(lines: &[String]) -> DnsSummary {
             continue;
         }
 
+        // Parse 5+ whitespace-delimited columns inside the ANSWER SECTION (name, ttl, class, type, rdata...).
         if in_answer_section && !trimmed.starts_with(';') {
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
             if parts.len() >= 5 {
@@ -385,11 +443,15 @@ pub struct RouteEntry {
     pub flags: String,
     /// Outgoing network interface (`en0`, `lo0`, `utun0`, etc.).
     pub netif: String,
-    /// Optional route expiration timer.
+    /// Optional route expiration timer in seconds (string representation, or empty if permanent).
     pub expire: String,
 }
 
 /// Queries the macOS kernel routing table synchronously via `/usr/sbin/netstat -rn`.
+///
+/// # Returns
+/// `Ok(Vec<RouteEntry>)` containing all parsed IPv4 and IPv6 routes, or `Err(String)` if launching
+/// or running `netstat` failed.
 pub fn query_routing_table() -> Result<Vec<RouteEntry>, String> {
     let output = Command::new("/usr/sbin/netstat")
         .args(["-rn"])
@@ -404,10 +466,17 @@ pub fn query_routing_table() -> Result<Vec<RouteEntry>, String> {
 }
 
 /// Parses `netstat -rn` output into structured IPv4 and IPv6 [`RouteEntry`] rows.
+///
+/// # Parameters
+/// * `text` - Complete stdout text captured from `/usr/sbin/netstat -rn`.
+///
+/// # Returns
+/// Ordered vector of parsed [`RouteEntry`] rows tagged with `"IPv4"` or `"IPv6"`.
 pub fn parse_netstat_routes(text: &str) -> Vec<RouteEntry> {
     let mut routes = Vec::new();
     let mut family = "IPv4";
 
+    // Track section headers ("Internet:" vs "Internet6:") and split each route line into columns.
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("Routing tables") {
@@ -454,6 +523,12 @@ pub struct WhoisHighlights {
 }
 
 /// Extracts concise highlight fields from raw `whois` lines.
+///
+/// # Parameters
+/// * `lines` - Raw stdout lines returned by `/usr/bin/whois`.
+///
+/// # Returns
+/// [`WhoisHighlights`] containing up to 12 deduplicated `(label, value)` pairs.
 pub fn parse_whois_highlights(lines: &[String]) -> WhoisHighlights {
     let mut fields: Vec<(String, String)> = Vec::new();
     let wanted = [
@@ -470,6 +545,7 @@ pub fn parse_whois_highlights(lines: &[String]) -> WhoisHighlights {
         ("Name Server", "Name Server"),
     ];
 
+    // Filter WHOIS comments, split key:value pairs, and capture up to 12 unique highlight fields.
     for line in lines {
         let t = line.trim();
         if t.is_empty() || t.starts_with('%') || t.starts_with('#') {
@@ -517,9 +593,17 @@ pub struct SpeedTestResult {
 }
 
 /// Parses output lines from `/usr/bin/networkQuality -v` into a [`SpeedTestResult`].
+///
+/// # Parameters
+/// * `lines` - Raw stdout lines captured from `/usr/bin/networkQuality -v`.
+///
+/// # Returns
+/// Structured [`SpeedTestResult`] populated with any parsed throughput, responsiveness, latency,
+/// and interface fields.
 pub fn parse_network_quality_output(lines: &[String]) -> SpeedTestResult {
     let mut res = SpeedTestResult::default();
 
+    // Match verbose networkQuality summary prefixes to extract capacities, RPM, and latencies.
     for line in lines {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("Downlink capacity:") {
@@ -531,6 +615,7 @@ pub fn parse_network_quality_output(lines: &[String]) -> SpeedTestResult {
             if let Some(rating) = trimmed.split_whitespace().next() {
                 res.responsiveness_rating = Some(rating.to_string());
             }
+            // Extract parenthesized "(XX.X milliseconds | NNNN RPM)" metrics when present.
             if let Some(open) = trimmed.find('(') {
                 let inside = &trimmed[open + 1..];
                 if let Some(ms_pos) = inside.find("milliseconds") {
@@ -559,6 +644,14 @@ pub fn parse_network_quality_output(lines: &[String]) -> SpeedTestResult {
     res
 }
 
+/// Parses a `networkQuality` bandwidth string (e.g. `"642.150 Mbps"`, `"1.25 Gbps"`, `"500 Kbps"`)
+/// and normalizes it into megabits per second (Mbps).
+///
+/// # Parameters
+/// * `s` - Trailing value slice following `"Downlink capacity:"` or `"Uplink capacity:"`.
+///
+/// # Returns
+/// Normalized throughput in Mbps (`f64`), or `None` if the leading number cannot be parsed.
 fn parse_capacity_mbps(s: &str) -> Option<f64> {
     let mut parts = s.split_whitespace();
     let num: f64 = parts.next()?.parse().ok()?;
@@ -576,6 +669,7 @@ fn parse_capacity_mbps(s: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
+    /// Verifies that `validate_host_input` accepts valid hosts/IPs and rejects shell or flag injection.
     #[test]
     fn validates_host_inputs_safely() {
         assert_eq!(validate_host_input("apple.com").unwrap(), "apple.com");
@@ -585,6 +679,7 @@ mod tests {
         assert!(validate_host_input("a; rm -rf /").is_err());
     }
 
+    /// Verifies incremental RTT, packet count, average, and jitter computation in `PingStats`.
     #[test]
     fn parses_ping_rtt_and_stats() {
         let mut stats = PingStats::default();
@@ -598,6 +693,7 @@ mod tests {
         assert!((stats.jitter_ms - 4.0).abs() < 0.01);
     }
 
+    /// Verifies structured output parsing for `dig`, `netstat -rn`, and `networkQuality -v`.
     #[test]
     fn parses_dig_netstat_whois_and_network_quality() {
         let dig_lines = vec![

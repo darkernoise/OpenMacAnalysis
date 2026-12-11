@@ -43,16 +43,16 @@ pub struct VolumeUsage {
     pub used_bytes: u64,
     /// Available space for non-root users in bytes.
     pub available_bytes: u64,
-    /// Volume utilization percentage (`0.0..=100.0`).
+    /// Volume utilization percentage (`0.0..=100.0`, `%`).
     pub used_pct: f32,
 }
 
 /// Single time-series sample of aggregate block storage throughput.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DiskIoPoint {
-    /// Aggregate read rate in bytes per second.
+    /// Aggregate read rate in bytes per second (`B/s`).
     pub read_bytes_per_sec: f64,
-    /// Aggregate write rate in bytes per second.
+    /// Aggregate write rate in bytes per second (`B/s`).
     pub write_bytes_per_sec: f64,
 }
 
@@ -61,13 +61,13 @@ pub struct DiskIoPoint {
 pub struct DiskSnapshot {
     /// Mounted storage volumes ordered with `"Macintosh HD"` first.
     pub volumes: Vec<VolumeUsage>,
-    /// Current aggregate read throughput in bytes per second.
+    /// Current aggregate read throughput in bytes per second (`B/s`).
     pub read_bytes_per_sec: f64,
-    /// Current aggregate write throughput in bytes per second.
+    /// Current aggregate write throughput in bytes per second (`B/s`).
     pub write_bytes_per_sec: f64,
-    /// Session peak read throughput in bytes per second.
+    /// Session peak read throughput in bytes per second (`B/s`).
     pub peak_read_bytes_per_sec: f64,
-    /// Session peak write throughput in bytes per second.
+    /// Session peak write throughput in bytes per second (`B/s`).
     pub peak_write_bytes_per_sec: f64,
     /// Whether `IOBlockStorageDriver` statistics were readable in this sample.
     pub io_telemetry_available: bool,
@@ -75,25 +75,45 @@ pub struct DiskSnapshot {
     pub io_history: VecDeque<DiskIoPoint>,
 }
 
+/// Cumulative aggregate block storage I/O byte counters summed across all drives.
 #[derive(Clone, Copy, Default)]
 struct RawIoCounters {
+    /// Cumulative bytes read across all `IOBlockStorageDriver` instances, in bytes.
     bytes_read: u64,
+    /// Cumulative bytes written across all `IOBlockStorageDriver` instances, in bytes.
     bytes_written: u64,
+    /// Whether at least one `IOBlockStorageDriver` exposed readable byte counters.
     found_any: bool,
 }
 
 /// Stateful collector for mounted disk capacities and live IOKit block I/O deltas.
 pub struct DiskCollector {
+    /// Previous sample's cumulative read/write byte counters for throughput delta calculation.
     prev_io: RawIoCounters,
+    /// Monotonic timestamp when `prev_io` was captured.
     prev_time: Instant,
+    /// Rolling ring buffer of Read/Write throughput samples (`B/s`).
     io_history: VecDeque<DiskIoPoint>,
+    /// Maximum number of samples retained in `io_history`.
     max_history: usize,
+    /// Highest aggregate read throughput observed during this session, in bytes per second (`B/s`).
     peak_read: f64,
+    /// Highest aggregate write throughput observed during this session, in bytes per second (`B/s`).
     peak_write: f64,
 }
 
 impl DiskCollector {
+    /// Creates a new `DiskCollector` and captures initial cumulative IOKit block I/O baselines.
+    ///
+    /// # Parameters
+    ///
+    /// - `max_history`: Maximum number of Read/Write throughput points retained in the rolling history buffer.
+    ///
+    /// # Returns
+    ///
+    /// An initialized `DiskCollector` ready for periodic `sample` calls.
     pub fn new(max_history: usize) -> Self {
+        // Record initial cumulative byte counters and timestamp so the first live sample has a valid baseline.
         let prev_io = query_disk_io_counters();
         Self {
             prev_io,
@@ -105,12 +125,20 @@ impl DiskCollector {
         }
     }
 
+    /// Queries mounted filesystem capacities, computes aggregate Read/Write block I/O
+    /// throughput since the previous sample, updates session peaks, and appends to rolling history.
+    ///
+    /// # Returns
+    ///
+    /// A [`DiskSnapshot`] containing sorted volume capacities, current and peak I/O rates,
+    /// and rolling throughput history.
     pub fn sample(&mut self) -> DiskSnapshot {
         let volumes = query_volumes();
         let now = Instant::now();
         let dt = now.duration_since(self.prev_time).as_secs_f64();
         let curr_io = query_disk_io_counters();
 
+        // Compute bytes/sec deltas only when at least 50 ms have elapsed to suppress division noise.
         let (read_bps, write_bps) = if dt > 0.05 && curr_io.found_any && self.prev_io.found_any {
             let dr = curr_io.bytes_read.saturating_sub(self.prev_io.bytes_read) as f64;
             let dw = curr_io
@@ -124,6 +152,7 @@ impl DiskCollector {
         self.prev_io = curr_io;
         self.prev_time = now;
 
+        // Track session high-water marks for graph scaling and summary display.
         if read_bps > self.peak_read {
             self.peak_read = read_bps;
         }
@@ -131,6 +160,7 @@ impl DiskCollector {
             self.peak_write = write_bps;
         }
 
+        // Maintain bounded ring-buffer length for the throughput sparkline.
         if self.io_history.len() >= self.max_history {
             self.io_history.pop_front();
         }
@@ -151,10 +181,16 @@ impl DiskCollector {
     }
 }
 
+/// Sums cumulative `Bytes (Read)` and `Bytes (Write)` counters across all macOS `IOBlockStorageDriver` services.
+///
+/// # Returns
+///
+/// A `RawIoCounters` struct containing aggregate read/write bytes and whether any driver reported statistics.
 #[cfg(target_os = "macos")]
 fn query_disk_io_counters() -> RawIoCounters {
     let mut totals = RawIoCounters::default();
 
+    // Traverse every block storage driver in IORegistry and accumulate its `Statistics` byte totals.
     visit_matching_services("IOBlockStorageDriver", |props| {
         if let Some(stats) = dict_get_dict(props, "Statistics") {
             let r = dict_get_i64(stats, "Bytes (Read)");
@@ -172,14 +208,26 @@ fn query_disk_io_counters() -> RawIoCounters {
     totals
 }
 
+/// Stub block I/O counter query for non-macOS compilation targets.
+///
+/// # Returns
+///
+/// Always returns a zeroed `RawIoCounters` with `found_any == false` on non-macOS targets.
 #[cfg(not(target_os = "macos"))]
 fn query_disk_io_counters() -> RawIoCounters {
     RawIoCounters::default()
 }
 
+/// Enumerates user-visible mounted filesystems on macOS via BSD `getmntinfo`.
+///
+/// # Returns
+///
+/// A vector of [`VolumeUsage`] entries with `"Macintosh HD"` placed first and external
+/// `/Volumes/*` mounts sorted alphabetically thereafter.
 #[cfg(target_os = "macos")]
 fn query_volumes() -> Vec<VolumeUsage> {
     let mut mntbuf: *mut libc::statfs = std::ptr::null_mut();
+    // Query cached kernel mount table without blocking on unresponsive network shares (`MNT_NOWAIT`).
     let count = unsafe { libc::getmntinfo(&mut mntbuf, libc::MNT_NOWAIT) };
     if count <= 0 || mntbuf.is_null() {
         return Vec::new();
@@ -189,6 +237,7 @@ fn query_volumes() -> Vec<VolumeUsage> {
     let mut volumes = Vec::new();
     let mut has_data_vol = false;
 
+    // Pass 1: check whether the APFS Data volume is mounted so `/` can be deduplicated.
     for st in entries {
         let mount_point = unsafe {
             CStr::from_ptr(st.f_mntonname.as_ptr())
@@ -201,6 +250,7 @@ fn query_volumes() -> Vec<VolumeUsage> {
         }
     }
 
+    // Pass 2: filter for real user-facing volumes and convert block counts into bytes.
     for st in entries {
         let mount_point = unsafe {
             CStr::from_ptr(st.f_mntonname.as_ptr())
@@ -236,6 +286,7 @@ fn query_volumes() -> Vec<VolumeUsage> {
             continue;
         };
 
+        // Multiply filesystem block counts by `f_bsize` to obtain byte capacities.
         let block_size = st.f_bsize as u64;
         let total_bytes = (st.f_blocks as u64).saturating_mul(block_size);
         let available_bytes = (st.f_bavail as u64).saturating_mul(block_size);
@@ -266,6 +317,11 @@ fn query_volumes() -> Vec<VolumeUsage> {
     volumes
 }
 
+/// Stub mounted volume query for non-macOS compilation targets.
+///
+/// # Returns
+///
+/// Always returns an empty vector on non-macOS targets.
 #[cfg(not(target_os = "macos"))]
 fn query_volumes() -> Vec<VolumeUsage> {
     Vec::new()

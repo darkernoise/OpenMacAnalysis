@@ -40,6 +40,11 @@ pub struct NetworkViewState {
 /// 1. Top: Wireless Connection Speed graph (Negotiated Link Speed + Live Wireless Transfer Speed)
 /// 2. Middle: Wireless Radio & Routing/DNS details
 /// 3. Bottom: Network Interfaces list with IPs, MACs, live rates, and byte/packet totals
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `net`: Latest [`NetworkSnapshot`] containing Wi-Fi metrics, routing/DNS state, and BSD interfaces.
+/// - `state`: Mutable [`NetworkViewState`] storing the inactive/virtual interface filter toggle.
 pub fn render_network_tab(
     ui: &mut Ui,
     net: &NetworkSnapshot,
@@ -57,6 +62,12 @@ pub fn render_network_tab(
     render_interfaces_card(ui, net, state);
 }
 
+/// Renders the top Wireless Connection Speed card containing status pills and paired
+/// negotiated link-rate and live Wi-Fi throughput time-series graphs.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `net`: Latest [`NetworkSnapshot`] supplying Wi-Fi telemetry and rolling history samples.
 fn render_wireless_speed_card(ui: &mut Ui, net: &NetworkSnapshot) {
     let wifi = &net.wifi;
     let status_color = if wifi.connected {
@@ -77,6 +88,7 @@ fn render_wireless_speed_card(ui: &mut Ui, net: &NetworkSnapshot) {
     };
 
     card_frame().show(ui, |ui| {
+        // Card header: headline link/transfer rate and live Wi-Fi metric pills.
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new("Wireless Connection Speed")
@@ -124,6 +136,7 @@ fn render_wireless_speed_card(ui: &mut Ui, net: &NetworkSnapshot) {
 
         ui.add_space(10.0);
 
+        // Extract Mbps series and compute rounded Y-axis ceilings for both plots.
         let link_hist: Vec<f32> = net
             .wifi_history
             .iter()
@@ -145,6 +158,7 @@ fn render_wireless_speed_card(ui: &mut Ui, net: &NetworkSnapshot) {
             .fold(0.0f32, f32::max);
         let xfer_max_y = nice_mbps_ceiling(max_xfer, 10.0);
 
+        // Responsive layout: 54%/46% split above 860 pt width, stacked vertically when narrow.
         let wide = ui.available_width() >= 860.0;
         if wide {
             let total_w = ui.available_width();
@@ -175,6 +189,13 @@ fn render_wireless_speed_card(ui: &mut Ui, net: &NetworkSnapshot) {
     });
 }
 
+/// Renders the negotiated Wi-Fi PHY transmit link-speed time-series plot.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `wifi`: Current [`WifiInfo`] providing PHY mode and channel band captions.
+/// - `link_hist`: Chronological negotiated link speed samples in Mbps.
+/// - `max_y`: Upper Y-axis scale ceiling in Mbps.
 fn render_link_speed_plot(ui: &mut Ui, wifi: &WifiInfo, link_hist: &[f32], max_y: f32) {
     ui.horizontal(|ui| {
         ui.label(
@@ -210,6 +231,14 @@ fn render_link_speed_plot(ui: &mut Ui, wifi: &WifiInfo, link_hist: &[f32], max_y
     );
 }
 
+/// Renders the live Wi-Fi download/upload throughput time-series plot.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `net`: Latest [`NetworkSnapshot`] supplying interface name and session peak speeds.
+/// - `rx_hist`: Chronological download throughput samples in Mbps.
+/// - `tx_hist`: Chronological upload throughput samples in Mbps.
+/// - `max_y`: Upper Y-axis scale ceiling in Mbps.
 fn render_wifi_transfer_plot(
     ui: &mut Ui,
     net: &NetworkSnapshot,
@@ -263,6 +292,11 @@ fn render_wifi_transfer_plot(
     );
 }
 
+/// Renders the middle Connection Details card containing the Wireless Radio and Routing & DNS tables.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `net`: Latest [`NetworkSnapshot`] providing radio properties, routes, DNS servers, and interfaces.
 fn render_wireless_and_routing_details(ui: &mut Ui, net: &NetworkSnapshot) {
     let wifi = &net.wifi;
     let route = &net.route_dns;
@@ -394,6 +428,7 @@ fn render_wireless_and_routing_details(ui: &mut Ui, net: &NetworkSnapshot) {
             ),
         ];
 
+        // Side-by-side detail panels above 760 pt width; stacked vertically on narrow viewports.
         let wide = ui.available_width() >= 760.0;
         if wide {
             ui.columns(2, |cols| {
@@ -408,6 +443,13 @@ fn render_wireless_and_routing_details(ui: &mut Ui, net: &NetworkSnapshot) {
     });
 }
 
+/// Renders a framed striped two-column detail panel with an optional Wi-Fi signal bar in its header.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `title`: Panel heading text (also used to salt the `egui::Grid` ID).
+/// - `rows`: Ordered `(label, value)` metadata rows.
+/// - `wifi_signal`: Optional [`WifiInfo`] used to render an inline signal quality meter when `rssi_dbm != 0`.
 fn render_detail_panel(
     ui: &mut Ui,
     title: &str,
@@ -460,6 +502,11 @@ fn render_detail_panel(
         });
 }
 
+/// Paints a compact `72x8` pt Wi-Fi signal quality progress bar alongside its numeric percentage.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `wifi`: Current [`WifiInfo`] supplying normalized signal quality (`0..=100%`) and RSSI color tier.
 fn draw_signal_bar(ui: &mut Ui, wifi: &WifiInfo) {
     let pct = wifi.signal_quality_pct();
     let color = signal_color(wifi);
@@ -486,11 +533,18 @@ fn draw_signal_bar(ui: &mut Ui, wifi: &WifiInfo) {
     });
 }
 
+/// Renders the bottom Network Interfaces card with an active/all toggle and per-interface cards.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `net`: Latest [`NetworkSnapshot`] supplying the full BSD interface inventory.
+/// - `state`: Mutable [`NetworkViewState`] controlling whether inactive/virtual interfaces are shown.
 fn render_interfaces_card(
     ui: &mut Ui,
     net: &NetworkSnapshot,
     state: &mut NetworkViewState,
 ) {
+    // Filter to wireless or active non-loopback interfaces unless "Show inactive & virtual" is checked.
     let visible: Vec<&NetworkInterfaceInfo> = net
         .interfaces
         .iter()
@@ -555,6 +609,11 @@ fn render_interfaces_card(
     });
 }
 
+/// Renders one bordered BSD network interface row showing status, metadata, live rates, and byte/packet totals.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `iface`: [`NetworkInterfaceInfo`] record describing the BSD interface to display.
 fn render_interface_row(ui: &mut Ui, iface: &NetworkInterfaceInfo) {
     let active = iface.is_up && iface.is_running;
     let status_color = if active { ACCENT_EMERALD } else { TEXT_MUTED };
@@ -572,6 +631,7 @@ fn render_interface_row(ui: &mut Ui, iface: &NetworkInterfaceInfo) {
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            // Top row: active status dot, BSD name, kind, MTU, MAC, and live down/up rates.
             ui.horizontal_wrapped(|ui| {
                 // Status dot
                 let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
@@ -635,6 +695,7 @@ fn render_interface_row(ui: &mut Ui, iface: &NetworkInterfaceInfo) {
 
             ui.add_space(4.0);
 
+            // Second row: IPv4/IPv6 addresses, cumulative byte & packet counters, and error counts.
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
                 if !iface.ipv4_addrs.is_empty() {
@@ -680,6 +741,13 @@ fn render_interface_row(ui: &mut Ui, iface: &NetworkInterfaceInfo) {
         });
 }
 
+/// Maps a Wi-Fi RSSI reading (in dBm) to a semantic signal-strength accent color.
+///
+/// # Parameters
+/// - `wifi`: [`WifiInfo`] containing connection state and `rssi_dbm` (dBm).
+///
+/// # Returns
+/// [`egui::Color32`] ranging from emerald (`>= -55` dBm) down to red (`< -75` dBm), or muted when disconnected.
 fn signal_color(wifi: &WifiInfo) -> egui::Color32 {
     if !wifi.connected || wifi.rssi_dbm == 0 {
         TEXT_MUTED
@@ -694,6 +762,17 @@ fn signal_color(wifi: &WifiInfo) -> egui::Color32 {
     }
 }
 
+/// Rounds an observed maximum wireless rate upward to a clean chart Y-axis ceiling in Mbps.
+///
+/// Adds `25%` headroom over `observed_max`, enforces a minimum `floor`, and snaps to
+/// step increments of `10`, `50`, `200`, or `500` Mbps depending on magnitude.
+///
+/// # Parameters
+/// - `observed_max`: Highest observed sample in the active window (Mbps).
+/// - `floor`: Minimum permissible Y-axis ceiling (Mbps).
+///
+/// # Returns
+/// Rounded upper Y-axis bound in Mbps.
 fn nice_mbps_ceiling(observed_max: f32, floor: f32) -> f32 {
     let target = (observed_max * 1.25).max(floor);
     if target >= 2000.0 {
@@ -707,5 +786,9 @@ fn nice_mbps_ceiling(observed_max: f32, floor: f32) -> f32 {
     }
 }
 
+/// Retains the `StrokeKind` import without triggering unused-import warnings.
+///
+/// # Parameters
+/// - `_`: Unused [`StrokeKind`] value.
 #[allow(dead_code)]
 fn _stroke_kind_unused(_: StrokeKind) {}

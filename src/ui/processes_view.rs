@@ -35,7 +35,7 @@ use super::theme::{
 };
 use super::widgets::{StackedSeries, draw_pill, draw_stacked_area_graph};
 
-/// Distinct, high-contrast colors for the top stacked process bands (plus muted slate for "Other").
+/// Distinct, high-contrast sRGB colors for the top 8 stacked process bands.
 const PROCESS_STACK_PALETTE: [egui::Color32; 8] = [
     egui::Color32::from_rgb(56, 189, 248),  // cyan
     egui::Color32::from_rgb(52, 211, 153),  // emerald
@@ -46,7 +46,10 @@ const PROCESS_STACK_PALETTE: [egui::Color32; 8] = [
     egui::Color32::from_rgb(244, 114, 182), // rose-pink
     egui::Color32::from_rgb(45, 212, 191),  // teal
 ];
+/// Muted slate sRGB color (`#64748B`) for the aggregated "Other" processes band.
 const OTHER_STACK_COLOR: egui::Color32 = egui::Color32::from_rgb(100, 116, 139);
+/// Indigo sRGB color (`#818CF8`) for the kernel/VM/GPU system-memory reconciliation band.
+const SYSTEM_MEM_STACK_COLOR: egui::Color32 = egui::Color32::from_rgb(129, 140, 248);
 
 /// Persistent UI interaction state for the Processes tab.
 pub struct ProcessesViewState {
@@ -64,10 +67,15 @@ pub struct ProcessesViewState {
     pub expanded_pids: HashSet<i32>,
     /// Currently selected PID for the bottom diagnostics inspector.
     pub selected_pid: Option<i32>,
+    /// Tracks whether the initial 3-level default tree expansion has been applied.
     initialized_defaults: bool,
 }
 
 impl Default for ProcessesViewState {
+    /// Creates a default [`ProcessesViewState`] sorted by descending CPU usage.
+    ///
+    /// # Returns
+    /// A fresh [`ProcessesViewState`] with empty filter, selection, and expansion sets.
     fn default() -> Self {
         Self {
             sort_key: ProcessSortKey::Cpu,
@@ -85,6 +93,10 @@ impl Default for ProcessesViewState {
 impl ProcessesViewState {
     /// Selects `key` as the active sort column, toggling ascending/descending if already active,
     /// and syncs the top stacked area chart when `key` corresponds to a resource metric.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable view state whose `sort_key`, `sort_dir`, and optional `chart_metric` are updated.
+    /// - `key`: Table column sort key clicked by the user.
     pub fn click_sort_column(&mut self, key: ProcessSortKey) {
         if self.sort_key == key {
             self.sort_dir = self.sort_dir.toggle();
@@ -97,6 +109,11 @@ impl ProcessesViewState {
         }
     }
 
+    /// Expands the top 3 levels of the process dependency tree once upon first render.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable view state whose `expanded_pids` set is populated once.
+    /// - `snap`: Initial [`ProcessSnapshot`] supplying the root process nodes.
     fn ensure_default_expansion(&mut self, snap: &ProcessSnapshot) {
         if self.initialized_defaults {
             return;
@@ -108,6 +125,12 @@ impl ProcessesViewState {
     }
 }
 
+/// Recursively inserts branch process PIDs into `set` down to `depth` levels.
+///
+/// # Parameters
+/// - `node`: Current [`ProcessNode`] subtree root.
+/// - `depth`: Remaining recursion depth in tree levels (`0` terminates recursion).
+/// - `set`: Mutable set of expanded PIDs.
 fn expand_to_depth(node: &ProcessNode, depth: usize, set: &mut HashSet<i32>) {
     if depth == 0 || node.children.is_empty() {
         return;
@@ -118,14 +141,31 @@ fn expand_to_depth(node: &ProcessNode, depth: usize, set: &mut HashSet<i32>) {
     }
 }
 
+/// Pre-flattened visible row entry used for O(1) virtualized scrolling in the process tree table.
 struct FlatRow<'a> {
+    /// Borrowed reference to the backing [`ProcessNode`].
     node: &'a ProcessNode,
+    /// Zero-based tree indentation depth from the root (capped at 12 during layout).
     depth: usize,
+    /// `true` when `node` has at least one child process.
     has_children: bool,
+    /// `true` when `node`'s direct children are currently expanded and visible below this row.
     is_expanded: bool,
+    /// `true` when a filter query is active and `node` itself matches (highlighted in emerald).
     self_hit: bool,
 }
 
+/// Flattens visible tree nodes in pre-order traversal into `out` for virtualized row rendering.
+///
+/// When `needle` is non-empty, prunes non-matching subtrees and automatically expands
+/// ancestors leading to matching descendants.
+///
+/// # Parameters
+/// - `node`: Current [`ProcessNode`] being visited.
+/// - `depth`: Current zero-based nesting depth in the process tree.
+/// - `needle`: Lowercased search query string (empty disables filtering).
+/// - `expanded`: Set of user-expanded parent PIDs consulted when no filter is active.
+/// - `out`: Output vector receiving flattened visible `FlatRow` records.
 fn flatten_visible_rows<'a>(
     node: &'a ProcessNode,
     depth: usize,
@@ -164,6 +204,12 @@ fn flatten_visible_rows<'a>(
 /// 1. Top rolling stacked area chart driven by the selected resource button/column
 /// 2. Summary & controls header + virtualized multi-column process dependency tree table
 /// 3. Selected process full diagnostics inspector card
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `snapshot`: Latest [`ProcessSnapshot`] containing the process hierarchy and rolling stacked history.
+/// - `total_ram_bytes`: Total physical system memory in bytes, used for per-process RAM percentage calculations.
+/// - `state`: Persistent [`ProcessesViewState`] holding sort, filter, expansion, chart metric, and selection state.
 pub fn render_processes_tab(
     ui: &mut Ui,
     snapshot: &ProcessSnapshot,
@@ -180,6 +226,7 @@ pub fn render_processes_tab(
     let mut sorted = snapshot.clone();
     sorted.sort(state.sort_key, state.sort_dir, state.show_subtree_rollup);
 
+    // Flatten the sorted dependency tree into a linear slice for viewport-virtualized scrolling.
     let needle = state.filter.trim().to_lowercase();
     let mut rows: Vec<FlatRow<'_>> = Vec::with_capacity(sorted.total_processes);
     for root in &sorted.roots {
@@ -337,6 +384,18 @@ pub fn render_processes_tab(
     render_process_inspector(ui, selected_node, &sorted, total_ram_bytes, state);
 }
 
+/// Renders the virtualized 11-column process dependency tree table with sticky sortable headers.
+///
+/// Uses a horizontal scroll wrapper around a sticky header bar and a vertical
+/// `ScrollArea::show_rows` viewport so only visible rows are laid out and painted
+/// even when hundreds of processes are active.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `rows`: Pre-flattened slice of visible `FlatRow` entries in display order.
+/// - `needle`: Lowercased active filter query (disables manual expand/collapse toggles while non-empty).
+/// - `total_ram_bytes`: Total physical RAM in bytes for highlighting high-memory processes (`>= 5%`).
+/// - `state`: Mutable [`ProcessesViewState`] updated when sorting, selecting, or expanding/collapsing rows.
 fn render_process_tree_table(
     ui: &mut Ui,
     rows: &[FlatRow<'_>],
@@ -348,7 +407,7 @@ fn render_process_tree_table(
     let table_h = 260.0;
     let row_h = 22.0;
 
-    // Column widths tailored to fit cleanly on desktop while supporting horizontal scroll on narrow windows.
+    // Fixed metric column widths (logical points); Process Tree column absorbs remaining width (>= 200 pt).
     let col_pid = 58.0;
     let col_ppid = 58.0;
     let col_cpu = 68.0;
@@ -752,6 +811,18 @@ fn render_process_tree_table(
         });
 }
 
+/// Renders the bottom full-diagnostics inspector card for the selected process.
+///
+/// Displays executable path, identity/dependency stats, CPU & scheduling counters,
+/// memory/I/O/wakeup telemetry across three responsive columns, plus clickable
+/// parent and direct-child navigation chips.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `selected`: Currently selected [`ProcessNode`], or `None` to display the selection hint.
+/// - `snapshot`: Sorted [`ProcessSnapshot`] queried to resolve parent dependency links.
+/// - `total_ram_bytes`: Total physical RAM in bytes for percentage display in the Memory pill.
+/// - `state`: Mutable [`ProcessesViewState`] updated when clicking parent/child navigation buttons.
 fn render_process_inspector(
     ui: &mut Ui,
     selected: Option<&ProcessNode>,
@@ -980,6 +1051,12 @@ fn render_process_inspector(
     });
 }
 
+/// Renders a framed striped two-column diagnostics table inside the process inspector.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `title`: Diagnostics group heading (also used to salt the `egui::Grid` ID).
+/// - `rows`: Ordered `(metric_name, formatted_value)` pairs.
 fn render_diag_box(ui: &mut Ui, title: &str, rows: &[(&str, String)]) {
     egui::Frame::NONE
         .fill(WELL_BG)
@@ -1013,6 +1090,18 @@ fn render_diag_box(ui: &mut Ui, title: &str, rows: &[(&str, String)]) {
         });
 }
 
+/// Renders one fixed-width clickable column header button in the sticky process table header.
+///
+/// Highlights the active sort column in cyan with a direction indicator and updates
+/// `state` (plus the synced stacked area chart) on click.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `width`: Fixed column width in logical points.
+/// - `label`: Header display text.
+/// - `key`: [`ProcessSortKey`] bound to this column.
+/// - `right_align`: When `true`, right-aligns the header text to match numeric columns.
+/// - `state`: Mutable [`ProcessesViewState`] queried for active sort state and updated on click.
 fn sortable_header_cell(
     ui: &mut Ui,
     width: f32,
@@ -1061,6 +1150,16 @@ fn sortable_header_cell(
     });
 }
 
+/// Renders a fixed-width, right-aligned, click-sensitive monospace table cell with truncation.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `width`: Cell width in logical points.
+/// - `text`: Formatted numeric or identifier string to display.
+/// - `color`: Foreground text color.
+///
+/// # Returns
+/// The [`egui::Response`] from the inner label so callers can react to clicks.
 fn right_mono_cell(ui: &mut Ui, width: f32, text: &str, color: egui::Color32) -> egui::Response {
     let inner = ui.allocate_ui_with_layout(
         Vec2::new(width, 18.0),
@@ -1083,6 +1182,13 @@ fn right_mono_cell(ui: &mut Ui, width: f32, text: &str, color: egui::Color32) ->
     inner.inner
 }
 
+/// Renders a fixed-width, left-aligned proportional text table cell with truncation.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `width`: Cell width in logical points.
+/// - `text`: Label string to display.
+/// - `color`: Foreground text color.
 fn left_text_cell(ui: &mut Ui, width: f32, text: &str, color: egui::Color32) {
     ui.allocate_ui_with_layout(
         Vec2::new(width, 18.0),
@@ -1097,11 +1203,23 @@ fn left_text_cell(ui: &mut Ui, width: f32, text: &str, color: egui::Color32) {
     );
 }
 
+/// Renders the top rolling stacked area chart card with synced metric buttons and clickable legend pills.
+///
+/// Aggregates the top 8 processes (plus System/Other reconciliation bands) across the
+/// snapshot history, computes a clean Y-axis ceiling, renders interactive process legend
+/// chips that select the process in the inspector below, and delegates painting to
+/// [`draw_stacked_area_graph`].
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `snapshot`: Latest [`ProcessSnapshot`] supplying the rolling per-process sample history.
+/// - `state`: Mutable [`ProcessesViewState`] providing `chart_metric` and updated on metric/legend clicks.
 fn render_process_stacked_chart(
     ui: &mut Ui,
     snapshot: &ProcessSnapshot,
     state: &mut ProcessesViewState,
 ) {
+    // Build top-N stacked time-series bands and find the peak stacked sum across the history window.
     let metric = state.chart_metric;
     let stacked = build_stacked_process_series(&snapshot.history, metric, PROCESS_STACK_PALETTE.len());
 
@@ -1184,6 +1302,8 @@ fn render_process_stacked_chart(
                         let idx = row_idx * pills_per_row + col_idx;
                         let color = if series.pid.is_some() {
                             PROCESS_STACK_PALETTE[idx % PROCESS_STACK_PALETTE.len()]
+                        } else if series.is_system_band {
+                            SYSTEM_MEM_STACK_COLOR
                         } else {
                             OTHER_STACK_COLOR
                         };
@@ -1236,6 +1356,10 @@ fn render_process_stacked_chart(
                             if click.clicked() {
                                 state.selected_pid = Some(pid);
                             }
+                        } else if series.is_system_band {
+                            resp.on_hover_text(
+                                "Wired kernel/GPU buffers, compressed VM pool, Apple Silicon tag storage, and system overhead reconciling per-process footprints to macOS Activity Monitor Memory Used.",
+                            );
                         }
                     }
                 });
@@ -1251,6 +1375,8 @@ fn render_process_stacked_chart(
                 values: &s.values,
                 color: if s.pid.is_some() {
                     PROCESS_STACK_PALETTE[idx % PROCESS_STACK_PALETTE.len()]
+                } else if s.is_system_band {
+                    SYSTEM_MEM_STACK_COLOR
                 } else {
                     OTHER_STACK_COLOR
                 },
@@ -1267,6 +1393,17 @@ fn render_process_stacked_chart(
     });
 }
 
+/// Rounds an observed peak stacked value upward to a clean chart Y-axis ceiling.
+///
+/// Adds `18%` headroom and applies metric-specific minimum floors and step sizes
+/// (percent for CPU, MiB for Memory, counts for Threads/OpenFiles, MB/s for DiskIo).
+///
+/// # Parameters
+/// - `metric`: Active [`ProcessChartMetric`] determining units, minimum floor, and tick steps.
+/// - `observed_peak`: Maximum stacked total observed across the current history window.
+///
+/// # Returns
+/// Rounded upper Y-axis bound in `metric`'s native units.
 fn nice_metric_ceiling(metric: ProcessChartMetric, observed_peak: f32) -> f32 {
     let target = (observed_peak * 1.18).max(match metric {
         ProcessChartMetric::Cpu => 25.0,
@@ -1315,6 +1452,14 @@ fn nice_metric_ceiling(metric: ProcessChartMetric, observed_peak: f32) -> f32 {
     }
 }
 
+/// Truncates a UTF-8 label string to at most `max_chars` characters, appending `"..."` if clipped.
+///
+/// # Parameters
+/// - `s`: Source string slice to abbreviate.
+/// - `max_chars`: Maximum Unicode scalar character budget before truncation.
+///
+/// # Returns
+/// Original string if within `max_chars`, otherwise the truncated prefix followed by `"..."`.
 fn truncate_label(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars {
@@ -1325,6 +1470,13 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Maps a macOS [`ProcessState`] to its semantic foreground accent color.
+///
+/// # Parameters
+/// - `st`: Process execution state variant.
+///
+/// # Returns
+/// [`egui::Color32`] highlighting running, stopped, zombie, or sleeping/idle states.
 fn state_color(st: ProcessState) -> egui::Color32 {
     match st {
         ProcessState::Running => ACCENT_EMERALD,
