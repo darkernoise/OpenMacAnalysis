@@ -25,6 +25,7 @@ description = "Native Apple Silicon Mac telemetry & utility suite written in Rus
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "wgpu"] }
 egui = "0.31.1"
 libc = "0.2"
+png = "0.18.1"
 
 [profile.release]
 opt-level = 3

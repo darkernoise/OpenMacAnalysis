@@ -370,7 +370,7 @@ fn render_system_devices_card(
 
         let needle = state.sys_filter.trim().to_lowercase();
         let wide = ui.available_width() >= 900.0;
-        let tree_height = 340.0;
+        let tree_height = 240.0;
 
         if wide {
             let total_w = ui.available_width();
@@ -475,7 +475,7 @@ fn render_usb_devices_card(
 
         let needle = state.usb_filter.trim().to_lowercase();
         let wide = ui.available_width() >= 900.0;
-        let tree_height = 260.0;
+        let tree_height = 195.0;
 
         if wide {
             let total_w = ui.available_width();
@@ -611,12 +611,14 @@ fn render_tree_node(
             ui.add_space(indent);
         }
 
-        // Disclosure triangle button
+        // Disclosure toggle button (ASCII for guaranteed font coverage)
         if has_children {
-            let arrow = if is_expanded { "▾" } else { "▸" };
+            let arrow = if is_expanded { "v" } else { ">" };
             let btn = egui::Button::new(
                 egui::RichText::new(arrow)
-                    .size(11.0)
+                    .size(10.5)
+                    .monospace()
+                    .strong()
                     .color(TEXT_SECONDARY),
             )
             .frame(false)

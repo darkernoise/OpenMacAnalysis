@@ -185,7 +185,7 @@ pub fn draw_time_series_graph(
     painter.rect_filled(rect, corner, WELL_BG);
     painter.rect_stroke(rect, corner, Stroke::new(1.0_f32, CARD_BORDER), StrokeKind::Inside);
 
-    let left_pad = 54.0;
+    let left_pad = 68.0;
     let right_pad = 12.0;
     let top_pad = 12.0;
     let bottom_pad = 16.0;

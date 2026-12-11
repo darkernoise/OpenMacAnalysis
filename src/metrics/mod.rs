@@ -27,6 +27,8 @@ pub mod gpu;
 pub mod iokit;
 pub mod memory;
 pub mod network;
+pub mod processes;
+pub mod redact;
 pub mod sysinfo;
 
 use cpu::{CpuCollector, CpuSnapshot};

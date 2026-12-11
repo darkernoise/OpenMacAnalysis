@@ -23,22 +23,31 @@
 //! and Disk Usage & I/O).
 
 pub mod network_view;
+pub mod processes_view;
 pub mod sysinfo_view;
 pub mod theme;
 pub mod widgets;
 
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use egui::{CornerRadius, Stroke, Ui, Vec2};
 
 use crate::metrics::memory::MemoryPressure;
+use crate::metrics::processes::{ProcessCollector, ProcessSnapshot};
+use crate::metrics::redact::{
+    redact_process_snapshot, redact_sysinfo_snapshot, redact_system_snapshot,
+};
 use crate::metrics::sysinfo::SystemInfoSnapshot;
 use crate::metrics::{
     DEFAULT_HISTORY_LEN, SystemSnapshot, TelemetryEngine, format_disk_bytes, format_ram_bytes,
     format_throughput,
 };
 use network_view::{NetworkViewState, render_network_tab};
+use processes_view::{ProcessesViewState, render_processes_tab};
 use sysinfo_view::{SysInfoViewState, render_sysinfo_tab};
 use theme::{
     ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ORANGE, ACCENT_RED,
@@ -59,6 +68,8 @@ pub enum ToolSection {
     SystemInfo,
     /// Wireless connection speed graph, radio/routing details, and network interfaces.
     Network,
+    /// Full macOS system process dependency tree and per-process diagnostics.
+    Processes,
 }
 
 impl ToolSection {
@@ -67,6 +78,7 @@ impl ToolSection {
             ToolSection::SystemUsage => "System Usage",
             ToolSection::SystemInfo => "System Information",
             ToolSection::Network => "Network",
+            ToolSection::Processes => "Processes",
         }
     }
 }
@@ -96,6 +108,23 @@ impl RefreshRate {
     }
 }
 
+/// Launch-time configuration passed from CLI arguments to [`OpenMacApp`].
+#[derive(Clone, Debug, Default)]
+pub struct LaunchConfig {
+    /// When `true`, scrubs serial numbers, UUIDs, hostnames, IPs, MACs, SSIDs, and local usernames.
+    pub redact: bool,
+    /// Optional output directory for automated redacted PNG screenshot capture of every tab.
+    pub capture_dir: Option<PathBuf>,
+}
+
+struct CaptureQueue {
+    dir: PathBuf,
+    steps: Vec<(ToolSection, &'static str)>,
+    current_idx: usize,
+    settle_frames: u8,
+    awaiting_event: bool,
+}
+
 /// Root `eframe::App` state managing live telemetry sampling, tab navigation,
 /// and per-tab interactive view state.
 pub struct OpenMacApp {
@@ -104,32 +133,95 @@ pub struct OpenMacApp {
     last_sample: Instant,
     refresh_rate: RefreshRate,
     paused: bool,
+    redact: bool,
     active_section: ToolSection,
     sysinfo: Option<SystemInfoSnapshot>,
     sysinfo_rx: Option<Receiver<SystemInfoSnapshot>>,
     sysinfo_state: SysInfoViewState,
     network_state: NetworkViewState,
+    process_collector: ProcessCollector,
+    process_snapshot: Option<ProcessSnapshot>,
+    processes_state: ProcessesViewState,
+    capture_queue: Option<CaptureQueue>,
     theme_initialized: bool,
 }
 
 impl OpenMacApp {
     /// Initializes the telemetry engine, captures an initial snapshot, and sets
     /// the opening tab to [`ToolSection::SystemUsage`].
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(_cc: &eframe::CreationContext<'_>, cfg: LaunchConfig) -> Self {
         let mut engine = TelemetryEngine::new(DEFAULT_HISTORY_LEN);
-        // Take an initial snapshot immediately (CPU delta starts fresh on the next tick).
-        let snapshot = engine.sample();
+        let mut process_collector = ProcessCollector::new();
+        let mut snapshot = engine.sample();
+        let mut sysinfo = None;
+        let mut process_snapshot = None;
+        let mut sysinfo_state = SysInfoViewState::default();
+        let mut processes_state = ProcessesViewState::default();
+        let mut capture_queue = None;
+
+        if let Some(dir) = cfg.capture_dir {
+            let _ = std::fs::create_dir_all(&dir);
+            // Warm up history graphs with real live samples so curves look populated.
+            let _ = process_collector.sample();
+            for _ in 0..24 {
+                std::thread::sleep(Duration::from_millis(90));
+                snapshot = engine.sample();
+            }
+            if cfg.redact {
+                redact_system_snapshot(&mut snapshot);
+            }
+
+            let mut si = SystemInfoSnapshot::collect(&snapshot);
+            if cfg.redact {
+                redact_sysinfo_snapshot(&mut si);
+            }
+            if let Some(first_sys) = si.system_devices.children.first() {
+                sysinfo_state.selected_sys_node = Some(first_sys.id);
+            }
+            if let Some(first_usb) = si.usb_devices.children.first() {
+                sysinfo_state.selected_usb_node = Some(first_usb.id);
+            }
+            sysinfo = Some(si);
+
+            let mut ps = process_collector.sample();
+            if cfg.redact {
+                redact_process_snapshot(&mut ps);
+            }
+            processes_state.selected_pid = Some(std::process::id() as i32);
+            process_snapshot = Some(ps);
+
+            capture_queue = Some(CaptureQueue {
+                dir,
+                steps: vec![
+                    (ToolSection::SystemUsage, "01-system-usage.png"),
+                    (ToolSection::SystemInfo, "02-system-information.png"),
+                    (ToolSection::Network, "03-network.png"),
+                    (ToolSection::Processes, "04-processes.png"),
+                ],
+                current_idx: 0,
+                settle_frames: 6,
+                awaiting_event: false,
+            });
+        } else if cfg.redact {
+            redact_system_snapshot(&mut snapshot);
+        }
+
         Self {
             engine,
             snapshot,
             last_sample: Instant::now() - Duration::from_millis(650),
             refresh_rate: RefreshRate::Normal,
-            paused: false,
+            paused: capture_queue.is_some(),
+            redact: cfg.redact,
             active_section: ToolSection::SystemUsage,
-            sysinfo: None,
+            sysinfo,
             sysinfo_rx: None,
-            sysinfo_state: SysInfoViewState::default(),
+            sysinfo_state,
             network_state: NetworkViewState::default(),
+            process_collector,
+            process_snapshot,
+            processes_state,
+            capture_queue,
             theme_initialized: false,
         }
     }
@@ -139,10 +231,14 @@ impl OpenMacApp {
             return;
         }
         let live_clone = self.snapshot.clone();
+        let redact = self.redact;
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = ctx.clone();
         std::thread::spawn(move || {
-            let info = SystemInfoSnapshot::collect(&live_clone);
+            let mut info = SystemInfoSnapshot::collect(&live_clone);
+            if redact {
+                redact_sysinfo_snapshot(&mut info);
+            }
             let _ = tx.send(info);
             repaint_ctx.request_repaint();
         });
@@ -171,7 +267,18 @@ impl OpenMacApp {
         let interval = self.refresh_rate.duration();
         let elapsed = self.last_sample.elapsed();
         if elapsed >= interval {
-            self.snapshot = self.engine.sample();
+            let mut next = self.engine.sample();
+            if self.redact {
+                redact_system_snapshot(&mut next);
+            }
+            self.snapshot = next;
+            if self.active_section == ToolSection::Processes {
+                let mut ps = self.process_collector.sample();
+                if self.redact {
+                    redact_process_snapshot(&mut ps);
+                }
+                self.process_snapshot = Some(ps);
+            }
             self.last_sample = Instant::now();
             ctx.request_repaint_after(interval);
         } else {
@@ -220,14 +327,15 @@ impl OpenMacApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let status_color = if self.paused { ACCENT_AMBER } else { ACCENT_EMERALD };
                         let status_label = if self.paused { "Paused" } else { "Live" };
-                        if ui
-                            .button(
-                                egui::RichText::new(format!("● {status_label}"))
-                                    .size(11.5)
-                                    .color(status_color),
-                            )
-                            .clicked()
-                        {
+                        let btn = egui::Button::new(
+                            egui::RichText::new(status_label)
+                                .size(11.5)
+                                .strong()
+                                .color(status_color),
+                        )
+                        .fill(with_alpha(status_color, 26))
+                        .stroke(Stroke::new(1.0_f32, with_alpha(status_color, 130)));
+                        if ui.add(btn).clicked() {
                             self.paused = !self.paused;
                             if !self.paused {
                                 self.last_sample = Instant::now() - self.refresh_rate.duration();
@@ -274,12 +382,14 @@ impl OpenMacApp {
             .stroke(Stroke::new(1.0_f32, CARD_BORDER))
             .inner_margin(egui::Margin::symmetric(16, 7))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for tab in [
                         ToolSection::SystemUsage,
                         ToolSection::SystemInfo,
                         ToolSection::Network,
+                        ToolSection::Processes,
                     ] {
                         let active = self.active_section == tab;
                         let fill = if active {
@@ -307,6 +417,12 @@ impl OpenMacApp {
                             self.active_section = tab;
                             if tab == ToolSection::SystemInfo && self.sysinfo.is_none() {
                                 self.trigger_sysinfo_scan(ctx);
+                            } else if tab == ToolSection::Processes {
+                                let mut ps = self.process_collector.sample();
+                                if self.redact {
+                                    redact_process_snapshot(&mut ps);
+                                }
+                                self.process_snapshot = Some(ps);
                             }
                         }
                     }
@@ -317,6 +433,7 @@ impl OpenMacApp {
     fn render_cpu_card(&self, ui: &mut Ui) {
         let cpu = &self.snapshot.cpu;
         card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             // Card header
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -366,7 +483,7 @@ impl OpenMacApp {
             ui.add_space(10.0);
 
             // Render core clusters (e.g. Super / Performance / Efficiency) with graphical tiles
-            let tile_size = Vec2::new(66.0, 58.0);
+            let tile_size = Vec2::new(62.0, 50.0);
             for (cluster_idx, cluster) in cpu.clusters.iter().enumerate() {
                 if cluster_idx > 0 {
                     ui.add_space(8.0);
@@ -447,6 +564,7 @@ impl OpenMacApp {
     fn render_gpu_card(&self, ui: &mut Ui) {
         let gpu = &self.snapshot.gpu;
         card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             // Card header
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -522,7 +640,7 @@ impl OpenMacApp {
             ui.add_space(8.0);
 
             // Graphical GPU core tiles matching the CPU core style
-            let tile_size = Vec2::new(66.0, 58.0);
+            let tile_size = Vec2::new(62.0, 50.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 for idx in 0..gpu.core_count {
@@ -667,7 +785,7 @@ impl OpenMacApp {
 
             draw_time_series_graph(
                 ui,
-                165.0,
+                125.0,
                 100.0,
                 |v| format!("{:.0}%", v),
                 &series,
@@ -825,7 +943,7 @@ impl OpenMacApp {
 
         draw_time_series_graph(
             ui,
-            150.0,
+            120.0,
             max_y,
             |v| {
                 if v >= 1000.0 {
@@ -839,6 +957,78 @@ impl OpenMacApp {
             &series,
         );
     }
+    fn step_screenshot_capture(&mut self, ctx: &egui::Context) {
+        let Some(queue) = self.capture_queue.as_mut() else {
+            return;
+        };
+
+        // Check whether a completed screenshot event arrived this frame.
+        let mut received_img: Option<std::sync::Arc<egui::ColorImage>> = None;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Screenshot { image, .. } = ev {
+                    received_img = Some(image.clone());
+                }
+            }
+        });
+
+        if let Some(img) = received_img {
+            if let Some((_, filename)) = queue.steps.get(queue.current_idx) {
+                let path = queue.dir.join(filename);
+                if let Err(err) = save_color_image_png(&path, &img) {
+                    eprintln!("Failed to save screenshot {}: {err}", path.display());
+                } else {
+                    eprintln!("Saved redacted screenshot: {}", path.display());
+                }
+            }
+            queue.current_idx += 1;
+            queue.awaiting_event = false;
+            queue.settle_frames = 6;
+
+            if queue.current_idx >= queue.steps.len() {
+                self.capture_queue = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        }
+
+        if let Some(&(section, _)) = queue.steps.get(queue.current_idx) {
+            self.active_section = section;
+            if !queue.awaiting_event {
+                if queue.settle_frames > 0 {
+                    queue.settle_frames -= 1;
+                    ctx.request_repaint();
+                } else {
+                    queue.awaiting_event = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                        egui::UserData::default(),
+                    ));
+                    ctx.request_repaint();
+                }
+            } else {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+fn save_color_image_png(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
+    let file = File::create(path)?;
+    let w = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, image.size[0] as u32, image.size[1] as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut raw = Vec::with_capacity(image.pixels.len() * 4);
+    for px in &image.pixels {
+        raw.extend_from_slice(&px.to_array());
+    }
+    writer
+        .write_image_data(&raw)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(())
 }
 
 impl eframe::App for OpenMacApp {
@@ -848,11 +1038,12 @@ impl eframe::App for OpenMacApp {
             self.theme_initialized = true;
         }
 
+        self.step_screenshot_capture(ctx);
         self.maybe_refresh(ctx);
         self.poll_sysinfo();
 
         egui::TopBottomPanel::top("header_panel")
-            .frame(egui::Frame::NONE)
+            .frame(egui::Frame::NONE.fill(theme::BG_BASE))
             .show(ctx, |ui| {
                 self.render_header(ui);
                 self.render_tab_strip(ui, ctx);
@@ -906,6 +1097,19 @@ impl eframe::App for OpenMacApp {
                                     &self.snapshot.network,
                                     &mut self.network_state,
                                 );
+                            }
+                            ToolSection::Processes => {
+                                if self.process_snapshot.is_none() {
+                                    self.process_snapshot = Some(self.process_collector.sample());
+                                }
+                                if let Some(psnap) = self.process_snapshot.as_ref() {
+                                    render_processes_tab(
+                                        ui,
+                                        psnap,
+                                        self.snapshot.memory.total_bytes,
+                                        &mut self.processes_state,
+                                    );
+                                }
                             }
                         }
                     });

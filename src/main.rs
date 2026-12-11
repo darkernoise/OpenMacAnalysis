@@ -18,20 +18,50 @@
 //!
 //! Launches the `eframe`/`egui` (`wgpu` Metal-backed) desktop window and hands
 //! control to [`ui::OpenMacApp`], which presents live System Usage, System
-//! Information (IOKit device and USB trees), and Network (CoreWLAN & BSD
-//! interface) views.
+//! Information (IOKit device and USB trees), Network (CoreWLAN & BSD
+//! interface), and Processes (dependency tree & diagnostics) views.
+//!
+//! Supports optional CLI flags:
+//! - `--redact`: Masks sensitive machine identifiers (serial numbers, UUIDs,
+//!   hostnames, IP/MAC addresses, Wi-Fi SSIDs, and local usernames).
+//! - `--capture-screenshots <dir>`: Captures redacted PNG screenshots of all
+//!   four tabs into `<dir>` and exits automatically.
 
 mod metrics;
 mod ui;
+
+use std::path::PathBuf;
 
 use eframe::egui;
 
 /// Application entry point configuring the native macOS desktop viewport.
 fn main() -> eframe::Result {
+    let mut redact = false;
+    let mut capture_dir: Option<PathBuf> = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--redact" => redact = true,
+            "--capture-screenshots" => {
+                if let Some(dir) = args.next() {
+                    capture_dir = Some(PathBuf::from(dir));
+                    redact = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let launch_cfg = ui::LaunchConfig {
+        redact,
+        capture_dir,
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OpenMacAnalysis")
-            .with_inner_size([1180.0, 900.0])
+            .with_inner_size([1240.0, 980.0])
             .with_min_inner_size([720.0, 620.0]),
         ..Default::default()
     };
@@ -39,6 +69,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "OpenMacAnalysis",
         options,
-        Box::new(|cc| Ok(Box::new(ui::OpenMacApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ui::OpenMacApp::new(cc, launch_cfg)))),
     )
 }
