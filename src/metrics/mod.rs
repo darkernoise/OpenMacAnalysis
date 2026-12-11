@@ -30,6 +30,7 @@ pub mod network;
 pub mod processes;
 pub mod redact;
 pub mod sysinfo;
+pub mod tools;
 
 use cpu::{CpuCollector, CpuSnapshot};
 use disk::{DiskCollector, DiskSnapshot};

@@ -22,7 +22,8 @@ use std::collections::HashSet;
 use egui::{CornerRadius, Sense, Stroke, Ui, Vec2};
 
 use crate::metrics::processes::{
-    ProcessNode, ProcessSnapshot, ProcessSortKey, ProcessState, format_cpu_time,
+    ProcessChartMetric, ProcessNode, ProcessSnapshot, ProcessSortKey, ProcessState, SortDirection,
+    build_stacked_process_series, format_cpu_time,
 };
 use crate::metrics::sysinfo::format_uptime;
 use crate::metrics::{format_disk_bytes, format_ram_bytes, format_throughput};
@@ -32,12 +33,29 @@ use super::theme::{
     ACCENT_VIOLET, CARD_BORDER, HEADER_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
     card_frame, usage_color, with_alpha,
 };
-use super::widgets::draw_pill;
+use super::widgets::{StackedSeries, draw_pill, draw_stacked_area_graph};
+
+/// Distinct, high-contrast colors for the top stacked process bands (plus muted slate for "Other").
+const PROCESS_STACK_PALETTE: [egui::Color32; 8] = [
+    egui::Color32::from_rgb(56, 189, 248),  // cyan
+    egui::Color32::from_rgb(52, 211, 153),  // emerald
+    egui::Color32::from_rgb(167, 139, 250), // violet
+    egui::Color32::from_rgb(251, 191, 36),  // amber
+    egui::Color32::from_rgb(251, 146, 60),  // orange
+    egui::Color32::from_rgb(96, 165, 250),  // blue
+    egui::Color32::from_rgb(244, 114, 182), // rose-pink
+    egui::Color32::from_rgb(45, 212, 191),  // teal
+];
+const OTHER_STACK_COLOR: egui::Color32 = egui::Color32::from_rgb(100, 116, 139);
 
 /// Persistent UI interaction state for the Processes tab.
 pub struct ProcessesViewState {
     /// Active sort column for ordering siblings within each tree level.
     pub sort_key: ProcessSortKey,
+    /// Active sort direction (`Ascending` or `Descending`).
+    pub sort_dir: SortDirection,
+    /// Active resource metric plotted in the top rolling stacked area chart.
+    pub chart_metric: ProcessChartMetric,
     /// Search filter applied across process name, PID, username, and executable path.
     pub filter: String,
     /// When `true`, displays and sorts by subtree rollup CPU and Memory on parent rows.
@@ -53,6 +71,8 @@ impl Default for ProcessesViewState {
     fn default() -> Self {
         Self {
             sort_key: ProcessSortKey::Cpu,
+            sort_dir: SortDirection::Descending,
+            chart_metric: ProcessChartMetric::Cpu,
             filter: String::new(),
             show_subtree_rollup: false,
             expanded_pids: HashSet::new(),
@@ -63,6 +83,20 @@ impl Default for ProcessesViewState {
 }
 
 impl ProcessesViewState {
+    /// Selects `key` as the active sort column, toggling ascending/descending if already active,
+    /// and syncs the top stacked area chart when `key` corresponds to a resource metric.
+    pub fn click_sort_column(&mut self, key: ProcessSortKey) {
+        if self.sort_key == key {
+            self.sort_dir = self.sort_dir.toggle();
+        } else {
+            self.sort_key = key;
+            self.sort_dir = key.default_direction();
+        }
+        if let Some(metric) = ProcessChartMetric::from_sort_key(key) {
+            self.chart_metric = metric;
+        }
+    }
+
     fn ensure_default_expansion(&mut self, snap: &ProcessSnapshot) {
         if self.initialized_defaults {
             return;
@@ -127,8 +161,9 @@ fn flatten_visible_rows<'a>(
 }
 
 /// Renders the Processes tab:
-/// 1. Summary & controls header + virtualized multi-column process dependency tree table
-/// 2. Selected process full diagnostics inspector card
+/// 1. Top rolling stacked area chart driven by the selected resource button/column
+/// 2. Summary & controls header + virtualized multi-column process dependency tree table
+/// 3. Selected process full diagnostics inspector card
 pub fn render_processes_tab(
     ui: &mut Ui,
     snapshot: &ProcessSnapshot,
@@ -138,9 +173,12 @@ pub fn render_processes_tab(
     state.ensure_default_expansion(snapshot);
     ui.spacing_mut().item_spacing.y = 12.0;
 
-    // Clone and sort according to active sort key so sibling ordering stays reactive.
+    // 1. Top Stacked Resource Usage Chart (driven by active resource button/column)
+    render_process_stacked_chart(ui, snapshot, state);
+
+    // Clone and sort according to active sort key and direction so sibling ordering stays reactive.
     let mut sorted = snapshot.clone();
-    sorted.sort(state.sort_key, state.show_subtree_rollup);
+    sorted.sort(state.sort_key, state.sort_dir, state.show_subtree_rollup);
 
     let needle = state.filter.trim().to_lowercase();
     let mut rows: Vec<FlatRow<'_>> = Vec::with_capacity(sorted.total_processes);
@@ -148,7 +186,7 @@ pub fn render_processes_tab(
         flatten_visible_rows(root, 0, &needle, &state.expanded_pids, &mut rows);
     }
 
-    // 1. Main Process Tree Table Card
+    // 2. Main Process Tree Table Card
     card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -188,55 +226,6 @@ pub fn render_processes_tab(
                 "Sum CPU",
                 &format!("{:.1}%", sorted.total_cpu_pct),
             );
-        });
-
-        ui.add_space(8.0);
-
-        // Controls row: Filter, Sort buttons, Rollup toggle, Expand/Collapse
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.filter)
-                    .desired_width(210.0)
-                    .hint_text("Filter name, PID, user, path..."),
-            );
-
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new("Sort:").size(11.0).color(TEXT_MUTED));
-            for key in [
-                ProcessSortKey::Cpu,
-                ProcessSortKey::Memory,
-                ProcessSortKey::Pid,
-                ProcessSortKey::Name,
-                ProcessSortKey::Threads,
-            ] {
-                let selected = state.sort_key == key;
-                let btn = egui::Button::new(
-                    egui::RichText::new(key.label())
-                        .size(11.0)
-                        .color(if selected { TEXT_PRIMARY } else { TEXT_MUTED }),
-                )
-                .fill(if selected {
-                    with_alpha(ACCENT_BLUE, 55)
-                } else {
-                    WELL_BG
-                })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if selected { ACCENT_BLUE } else { CARD_BORDER },
-                ));
-                if ui.add(btn).clicked() {
-                    state.sort_key = key;
-                }
-            }
-
-            ui.add_space(6.0);
-            ui.checkbox(
-                &mut state.show_subtree_rollup,
-                egui::RichText::new("Subtree rollup")
-                    .size(11.0)
-                    .color(TEXT_SECONDARY),
-            )
-            .on_hover_text("Display combined CPU and Memory totals for each process plus all its child dependencies.");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Collapse").clicked() {
@@ -261,6 +250,82 @@ pub fn render_processes_tab(
 
         ui.add_space(8.0);
 
+        // Controls row: Filter, Sort buttons, Direction toggle, Subtree rollup
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.filter)
+                    .desired_width(195.0)
+                    .hint_text("Filter name, PID, user, path..."),
+            );
+
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Sort:").size(11.0).color(TEXT_MUTED));
+            for key in [
+                ProcessSortKey::Cpu,
+                ProcessSortKey::Memory,
+                ProcessSortKey::Threads,
+                ProcessSortKey::OpenFiles,
+                ProcessSortKey::DiskIo,
+                ProcessSortKey::Pid,
+                ProcessSortKey::Name,
+            ] {
+                let selected = state.sort_key == key;
+                let text = if selected {
+                    format!("{} {}", key.label(), state.sort_dir.indicator())
+                } else {
+                    key.label().to_string()
+                };
+                let btn = egui::Button::new(
+                    egui::RichText::new(text)
+                        .size(11.0)
+                        .color(if selected { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .fill(if selected {
+                    with_alpha(ACCENT_BLUE, 55)
+                } else {
+                    WELL_BG
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if selected { ACCENT_BLUE } else { CARD_BORDER },
+                ));
+                if ui.add(btn).clicked() {
+                    state.click_sort_column(key);
+                }
+            }
+
+            let dir_btn = egui::Button::new(
+                egui::RichText::new(format!(
+                    "{} {}",
+                    state.sort_dir.label(),
+                    state.sort_dir.indicator()
+                ))
+                .size(11.0)
+                .monospace()
+                .color(ACCENT_CYAN),
+            )
+            .fill(WELL_BG)
+            .stroke(Stroke::new(1.0_f32, CARD_BORDER));
+            if ui
+                .add(dir_btn)
+                .on_hover_text("Toggle ascending / descending sort order")
+                .clicked()
+            {
+                state.sort_dir = state.sort_dir.toggle();
+            }
+
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut state.show_subtree_rollup,
+                egui::RichText::new("Subtree rollup")
+                    .size(11.0)
+                    .color(TEXT_SECONDARY),
+            )
+            .on_hover_text("Display combined CPU and Memory totals for each process plus all its child dependencies.");
+        });
+
+        ui.add_space(8.0);
+
         // Multi-column virtualized tree table
         render_process_tree_table(ui, &rows, &needle, total_ram_bytes, state);
     });
@@ -280,7 +345,7 @@ fn render_process_tree_table(
     state: &mut ProcessesViewState,
 ) {
     let filtering = !needle.is_empty();
-    let table_h = 315.0;
+    let table_h = 260.0;
     let row_h = 22.0;
 
     // Column widths tailored to fit cleanly on desktop while supporting horizontal scroll on narrow windows.
@@ -317,7 +382,7 @@ fn render_process_tree_table(
                 .id_salt("proc_tree_hscroll")
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    // Sticky column header row
+                    // Sticky clickable column header row (click any column to sort asc/desc)
                     egui::Frame::NONE
                         .fill(HEADER_BG)
                         .corner_radius(CornerRadius::same(5))
@@ -325,27 +390,94 @@ fn render_process_tree_table(
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                header_cell(ui, col_name, "Process Tree (Dependencies)", false);
-                                header_cell(ui, col_pid, "PID", true);
-                                header_cell(ui, col_ppid, "PPID", true);
-                                header_cell(
+                                sortable_header_cell(
+                                    ui,
+                                    col_name,
+                                    "Process Tree (Dependencies)",
+                                    ProcessSortKey::Name,
+                                    false,
+                                    state,
+                                );
+                                sortable_header_cell(
+                                    ui,
+                                    col_pid,
+                                    "PID",
+                                    ProcessSortKey::Pid,
+                                    true,
+                                    state,
+                                );
+                                sortable_header_cell(
+                                    ui,
+                                    col_ppid,
+                                    "PPID",
+                                    ProcessSortKey::Ppid,
+                                    true,
+                                    state,
+                                );
+                                sortable_header_cell(
                                     ui,
                                     col_cpu,
                                     if state.show_subtree_rollup { "Σ CPU %" } else { "CPU %" },
+                                    ProcessSortKey::Cpu,
                                     true,
+                                    state,
                                 );
-                                header_cell(
+                                sortable_header_cell(
                                     ui,
                                     col_mem,
                                     if state.show_subtree_rollup { "Σ Memory" } else { "Memory" },
+                                    ProcessSortKey::Memory,
                                     true,
+                                    state,
                                 );
-                                header_cell(ui, col_thr, "Threads", true);
-                                header_cell(ui, col_fds, "FDs", true);
-                                header_cell(ui, col_state, "State", false);
-                                header_cell(ui, col_user, "User", false);
-                                header_cell(ui, col_disk, "Disk R/W", true);
-                                header_cell(ui, col_age, "Age", true);
+                                sortable_header_cell(
+                                    ui,
+                                    col_thr,
+                                    "Threads",
+                                    ProcessSortKey::Threads,
+                                    true,
+                                    state,
+                                );
+                                sortable_header_cell(
+                                    ui,
+                                    col_fds,
+                                    "FDs",
+                                    ProcessSortKey::OpenFiles,
+                                    true,
+                                    state,
+                                );
+                                sortable_header_cell(
+                                    ui,
+                                    col_state,
+                                    "State",
+                                    ProcessSortKey::State,
+                                    false,
+                                    state,
+                                );
+                                sortable_header_cell(
+                                    ui,
+                                    col_user,
+                                    "User",
+                                    ProcessSortKey::User,
+                                    false,
+                                    state,
+                                );
+                                sortable_header_cell(
+                                    ui,
+                                    col_disk,
+                                    "Disk R/W",
+                                    ProcessSortKey::DiskIo,
+                                    true,
+                                    state,
+                                );
+                                sortable_header_cell(
+                                    ui,
+                                    col_age,
+                                    "Age",
+                                    ProcessSortKey::Age,
+                                    true,
+                                    state,
+                                );
                             });
                         });
 
@@ -881,21 +1013,51 @@ fn render_diag_box(ui: &mut Ui, title: &str, rows: &[(&str, String)]) {
         });
 }
 
-fn header_cell(ui: &mut Ui, width: f32, label: &str, right_align: bool) {
+fn sortable_header_cell(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    key: ProcessSortKey,
+    right_align: bool,
+    state: &mut ProcessesViewState,
+) {
+    let active = state.sort_key == key;
+    let text = if active {
+        format!("{label} {}", state.sort_dir.indicator())
+    } else {
+        label.to_string()
+    };
+    let color = if active { ACCENT_CYAN } else { TEXT_SECONDARY };
     let layout = if right_align {
         egui::Layout::right_to_left(egui::Align::Center)
     } else {
         egui::Layout::left_to_right(egui::Align::Center)
     };
-    ui.allocate_ui_with_layout(Vec2::new(width, 16.0), layout, |ui| {
+    ui.allocate_ui_with_layout(Vec2::new(width, 18.0), layout, |ui| {
         ui.set_min_width(width);
         ui.set_max_width(width);
-        ui.label(
-            egui::RichText::new(label)
+        let btn = egui::Button::new(
+            egui::RichText::new(text)
                 .size(11.0)
                 .strong()
-                .color(TEXT_SECONDARY),
-        );
+                .color(color),
+        )
+        .frame(false)
+        .min_size(Vec2::new(0.0, 18.0));
+        let resp = ui
+            .add(btn)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "Click to sort by {label} ({})",
+                if active {
+                    state.sort_dir.toggle().label()
+                } else {
+                    key.default_direction().label()
+                }
+            ));
+        if resp.clicked() {
+            state.click_sort_column(key);
+        }
     });
 }
 
@@ -933,6 +1095,234 @@ fn left_text_cell(ui: &mut Ui, width: f32, text: &str, color: egui::Color32) {
             );
         },
     );
+}
+
+fn render_process_stacked_chart(
+    ui: &mut Ui,
+    snapshot: &ProcessSnapshot,
+    state: &mut ProcessesViewState,
+) {
+    let metric = state.chart_metric;
+    let stacked = build_stacked_process_series(&snapshot.history, metric, PROCESS_STACK_PALETTE.len());
+
+    let latest_total: f32 = stacked.iter().map(|s| s.latest).sum();
+    let n_samples = snapshot.history.len();
+    let mut peak_total = 0.0f32;
+    for i in 0..n_samples {
+        let sum_at_i: f32 = stacked
+            .iter()
+            .map(|s| s.values.get(i).copied().unwrap_or(0.0))
+            .sum();
+        if sum_at_i > peak_total {
+            peak_total = sum_at_i;
+        }
+    }
+    let max_y = nice_metric_ceiling(metric, peak_total);
+
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+
+        // Chart header: title, live stacked total, and quick metric buttons synced with table sort
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(metric.title())
+                    .size(15.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                egui::RichText::new(metric.format_value(latest_total))
+                    .size(15.5)
+                    .monospace()
+                    .strong()
+                    .color(ACCENT_CYAN),
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (btn_metric, sort_key, label) in [
+                    (ProcessChartMetric::DiskIo, ProcessSortKey::DiskIo, "Disk R/W"),
+                    (ProcessChartMetric::OpenFiles, ProcessSortKey::OpenFiles, "FDs"),
+                    (ProcessChartMetric::Threads, ProcessSortKey::Threads, "Threads"),
+                    (ProcessChartMetric::Memory, ProcessSortKey::Memory, "Memory"),
+                    (ProcessChartMetric::Cpu, ProcessSortKey::Cpu, "CPU %"),
+                ] {
+                    let active = state.chart_metric == btn_metric;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label)
+                            .size(11.0)
+                            .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                    )
+                    .fill(if active {
+                        with_alpha(ACCENT_BLUE, 55)
+                    } else {
+                        WELL_BG
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if active { ACCENT_BLUE } else { CARD_BORDER },
+                    ));
+                    if ui.add(btn).clicked() {
+                        state.chart_metric = btn_metric;
+                        if state.sort_key != sort_key {
+                            state.sort_key = sort_key;
+                            state.sort_dir = sort_key.default_direction();
+                        }
+                    }
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // Compact clickable legend pills arranged in fixed rows so the card never widens past the viewport
+        if !stacked.is_empty() {
+            let pills_per_row = ((ui.available_width() / 235.0) as usize).clamp(2, 5);
+            for (row_idx, chunk) in stacked.chunks(pills_per_row).enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (col_idx, series) in chunk.iter().enumerate() {
+                        let idx = row_idx * pills_per_row + col_idx;
+                        let color = if series.pid.is_some() {
+                            PROCESS_STACK_PALETTE[idx % PROCESS_STACK_PALETTE.len()]
+                        } else {
+                            OTHER_STACK_COLOR
+                        };
+                        let selected = series.pid.is_some() && state.selected_pid == series.pid;
+                        let short_label = truncate_label(&series.label, 22);
+                        let frame = egui::Frame::NONE
+                            .fill(if selected {
+                                with_alpha(color, 36)
+                            } else {
+                                WELL_BG
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected { color } else { CARD_BORDER },
+                            ))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(7, 3));
+
+                        let resp = frame
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let (dot, _) =
+                                        ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                    ui.painter().circle_filled(dot.center(), 3.2, color);
+                                    ui.label(
+                                        egui::RichText::new(&short_label)
+                                            .size(10.5)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(metric.format_value(series.latest))
+                                            .size(10.5)
+                                            .monospace()
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                });
+                            })
+                            .response;
+
+                        if let Some(pid) = series.pid {
+                            let click = resp
+                                .interact(Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "{} — click to inspect below",
+                                    series.label
+                                ));
+                            if click.clicked() {
+                                state.selected_pid = Some(pid);
+                            }
+                        }
+                    }
+                });
+            }
+            ui.add_space(6.0);
+        }
+
+        let layers: Vec<StackedSeries<'_>> = stacked
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| StackedSeries {
+                name: &s.label,
+                values: &s.values,
+                color: if s.pid.is_some() {
+                    PROCESS_STACK_PALETTE[idx % PROCESS_STACK_PALETTE.len()]
+                } else {
+                    OTHER_STACK_COLOR
+                },
+            })
+            .collect();
+
+        draw_stacked_area_graph(
+            ui,
+            150.0,
+            max_y,
+            |v| metric.format_value(v),
+            &layers,
+        );
+    });
+}
+
+fn nice_metric_ceiling(metric: ProcessChartMetric, observed_peak: f32) -> f32 {
+    let target = (observed_peak * 1.18).max(match metric {
+        ProcessChartMetric::Cpu => 25.0,
+        ProcessChartMetric::Memory => 512.0,
+        ProcessChartMetric::Threads => 100.0,
+        ProcessChartMetric::OpenFiles => 100.0,
+        ProcessChartMetric::DiskIo => 5.0,
+    });
+    match metric {
+        ProcessChartMetric::Cpu => {
+            if target >= 200.0 {
+                (target / 100.0).ceil() * 100.0
+            } else if target >= 100.0 {
+                (target / 50.0).ceil() * 50.0
+            } else {
+                (target / 25.0).ceil() * 25.0
+            }
+        }
+        ProcessChartMetric::Memory => {
+            if target >= 4096.0 {
+                (target / 2048.0).ceil() * 2048.0
+            } else if target >= 1024.0 {
+                (target / 512.0).ceil() * 512.0
+            } else {
+                (target / 256.0).ceil() * 256.0
+            }
+        }
+        ProcessChartMetric::Threads | ProcessChartMetric::OpenFiles => {
+            if target >= 2000.0 {
+                (target / 1000.0).ceil() * 1000.0
+            } else if target >= 500.0 {
+                (target / 250.0).ceil() * 250.0
+            } else {
+                (target / 50.0).ceil() * 50.0
+            }
+        }
+        ProcessChartMetric::DiskIo => {
+            if target >= 100.0 {
+                (target / 50.0).ceil() * 50.0
+            } else if target >= 20.0 {
+                (target / 10.0).ceil() * 10.0
+            } else {
+                (target / 5.0).ceil() * 5.0
+            }
+        }
+    }
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}...")
+    }
 }
 
 fn state_color(st: ProcessState) -> egui::Color32 {

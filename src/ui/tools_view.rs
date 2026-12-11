@@ -1,0 +1,1581 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Tools tab UI providing native macOS Ping, DNS Query, Route Display
+//! (kernel routing table + Traceroute), Whois, and Network Speed Test
+//! (`networkQuality`) with non-blocking streaming output and live graphs.
+
+use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+
+use crate::metrics::tools::{
+    DnsSummary, PingStats, RouteEntry, RunningToolJob, SpeedTestResult, ToolEvent, WhoisHighlights,
+    parse_dig_output, parse_network_quality_output, parse_whois_highlights, query_routing_table,
+    validate_host_input,
+};
+
+use super::theme::{
+    ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ORANGE, ACCENT_RED,
+    ACCENT_VIOLET, CARD_BORDER, HEADER_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
+    card_frame, with_alpha,
+};
+use super::widgets::{GraphSeries, draw_pill, draw_time_series_graph};
+
+/// Active utility selected inside the Tools tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveTool {
+    /// ICMP echo latency probe with live RTT chart.
+    Ping,
+    /// DNS record query via `dig`.
+    Dns,
+    /// macOS kernel routing table (`netstat -rn`) and live Traceroute.
+    Route,
+    /// Domain and IP WHOIS lookup.
+    Whois,
+    /// Native macOS `networkQuality` bandwidth and responsiveness test.
+    SpeedTest,
+}
+
+impl ActiveTool {
+    fn label(self) -> &'static str {
+        match self {
+            ActiveTool::Ping => "Ping",
+            ActiveTool::Dns => "DNS Query",
+            ActiveTool::Route => "Route Display",
+            ActiveTool::Whois => "Whois",
+            ActiveTool::SpeedTest => "Speed Test",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PingCount {
+    Four,
+    Ten,
+    Twenty,
+    Continuous,
+}
+
+impl PingCount {
+    fn label(self) -> &'static str {
+        match self {
+            PingCount::Four => "4",
+            PingCount::Ten => "10",
+            PingCount::Twenty => "20",
+            PingCount::Continuous => "Continuous",
+        }
+    }
+
+    fn count_arg(self) -> Option<&'static str> {
+        match self {
+            PingCount::Four => Some("4"),
+            PingCount::Ten => Some("10"),
+            PingCount::Twenty => Some("20"),
+            PingCount::Continuous => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteSubMode {
+    Table,
+    Traceroute,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteFamilyFilter {
+    All,
+    Ipv4,
+    Ipv6,
+}
+
+/// Persistent interactive state for every utility inside the Tools tab.
+pub struct ToolsViewState {
+    /// Currently selected sub-tool.
+    pub active_tool: ActiveTool,
+
+    // Ping state
+    ping_host: String,
+    ping_count: PingCount,
+    ping_job: Option<RunningToolJob>,
+    ping_lines: Vec<String>,
+    ping_stats: PingStats,
+    ping_error: Option<String>,
+
+    // DNS state
+    dns_domain: String,
+    dns_type: String,
+    dns_server: String,
+    dns_job: Option<RunningToolJob>,
+    dns_lines: Vec<String>,
+    dns_summary: DnsSummary,
+    dns_error: Option<String>,
+
+    // Route & Traceroute state
+    route_mode: RouteSubMode,
+    route_family: RouteFamilyFilter,
+    route_filter: String,
+    routes: Vec<RouteEntry>,
+    routes_loaded: bool,
+    routes_error: Option<String>,
+    trace_host: String,
+    trace_resolve: bool,
+    trace_max_hops: u32,
+    trace_job: Option<RunningToolJob>,
+    trace_lines: Vec<String>,
+    trace_error: Option<String>,
+
+    // Whois state
+    whois_query: String,
+    whois_filter: String,
+    whois_job: Option<RunningToolJob>,
+    whois_lines: Vec<String>,
+    whois_highlights: WhoisHighlights,
+    whois_error: Option<String>,
+
+    // Speed Test state
+    speed_sequential: bool,
+    speed_interface: String,
+    speed_job: Option<RunningToolJob>,
+    speed_lines: Vec<String>,
+    speed_result: SpeedTestResult,
+    speed_error: Option<String>,
+}
+
+impl Default for ToolsViewState {
+    fn default() -> Self {
+        Self {
+            active_tool: ActiveTool::Ping,
+
+            ping_host: "1.1.1.1".to_string(),
+            ping_count: PingCount::Ten,
+            ping_job: None,
+            ping_lines: Vec::new(),
+            ping_stats: PingStats::default(),
+            ping_error: None,
+
+            dns_domain: "apple.com".to_string(),
+            dns_type: "A".to_string(),
+            dns_server: String::new(),
+            dns_job: None,
+            dns_lines: Vec::new(),
+            dns_summary: DnsSummary::default(),
+            dns_error: None,
+
+            route_mode: RouteSubMode::Table,
+            route_family: RouteFamilyFilter::All,
+            route_filter: String::new(),
+            routes: Vec::new(),
+            routes_loaded: false,
+            routes_error: None,
+            trace_host: "1.1.1.1".to_string(),
+            trace_resolve: false,
+            trace_max_hops: 20,
+            trace_job: None,
+            trace_lines: Vec::new(),
+            trace_error: None,
+
+            whois_query: "apple.com".to_string(),
+            whois_filter: String::new(),
+            whois_job: None,
+            whois_lines: Vec::new(),
+            whois_highlights: WhoisHighlights::default(),
+            whois_error: None,
+
+            speed_sequential: false,
+            speed_interface: String::new(),
+            speed_job: None,
+            speed_lines: Vec::new(),
+            speed_result: SpeedTestResult::default(),
+            speed_error: None,
+        }
+    }
+}
+
+impl ToolsViewState {
+    /// Polls any active background tool jobs and drains their streaming output lines.
+    pub fn poll_jobs(&mut self, ctx: &egui::Context) {
+        let mut any_running = false;
+
+        // 1. Ping
+        if let Some(job) = &self.ping_job {
+            let events = job.drain_events();
+            let mut finished = false;
+            for ev in events {
+                match ev {
+                    ToolEvent::Line(line) => {
+                        self.ping_stats.ingest_line(&line);
+                        self.ping_lines.push(line);
+                    }
+                    ToolEvent::Finished {
+                        exit_code,
+                        cancelled,
+                    } => {
+                        if cancelled {
+                            self.ping_lines.push("--- Ping stopped by user ---".to_string());
+                        } else if let Some(code) = exit_code.filter(|&c| c != 0) {
+                            self.ping_error = Some(format!("ping exited with status {code}"));
+                        }
+                        finished = true;
+                    }
+                    ToolEvent::Error(e) => {
+                        self.ping_error = Some(e);
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                self.ping_job = None;
+            } else {
+                any_running = true;
+            }
+        }
+
+        // 2. DNS
+        if let Some(job) = &self.dns_job {
+            let events = job.drain_events();
+            let mut finished = false;
+            for ev in events {
+                match ev {
+                    ToolEvent::Line(line) => self.dns_lines.push(line),
+                    ToolEvent::Finished {
+                        exit_code,
+                        cancelled,
+                    } => {
+                        self.dns_summary = parse_dig_output(&self.dns_lines);
+                        if !cancelled {
+                            if let Some(code) = exit_code.filter(|&c| c != 0) {
+                                self.dns_error = Some(format!("dig exited with status {code}"));
+                            }
+                        }
+                        finished = true;
+                    }
+                    ToolEvent::Error(e) => {
+                        self.dns_error = Some(e);
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                self.dns_job = None;
+            } else {
+                any_running = true;
+            }
+        }
+
+        // 3. Traceroute
+        if let Some(job) = &self.trace_job {
+            let events = job.drain_events();
+            let mut finished = false;
+            for ev in events {
+                match ev {
+                    ToolEvent::Line(line) => self.trace_lines.push(line),
+                    ToolEvent::Finished {
+                        exit_code,
+                        cancelled,
+                    } => {
+                        if cancelled {
+                            self.trace_lines.push("--- Traceroute stopped by user ---".to_string());
+                        } else if let Some(code) = exit_code.filter(|&c| c != 0) {
+                            self.trace_error = Some(format!("traceroute exited with status {code}"));
+                        }
+                        finished = true;
+                    }
+                    ToolEvent::Error(e) => {
+                        self.trace_error = Some(e);
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                self.trace_job = None;
+            } else {
+                any_running = true;
+            }
+        }
+
+        // 4. Whois
+        if let Some(job) = &self.whois_job {
+            let events = job.drain_events();
+            let mut finished = false;
+            for ev in events {
+                match ev {
+                    ToolEvent::Line(line) => self.whois_lines.push(line),
+                    ToolEvent::Finished {
+                        exit_code,
+                        cancelled,
+                    } => {
+                        self.whois_highlights = parse_whois_highlights(&self.whois_lines);
+                        if !cancelled {
+                            if let Some(code) = exit_code.filter(|&c| c != 0) {
+                                self.whois_error = Some(format!("whois exited with status {code}"));
+                            }
+                        }
+                        finished = true;
+                    }
+                    ToolEvent::Error(e) => {
+                        self.whois_error = Some(e);
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                self.whois_job = None;
+            } else {
+                any_running = true;
+            }
+        }
+
+        // 5. Speed Test
+        if let Some(job) = &self.speed_job {
+            let events = job.drain_events();
+            let mut finished = false;
+            for ev in events {
+                match ev {
+                    ToolEvent::Line(line) => {
+                        self.speed_lines.push(line);
+                        self.speed_result = parse_network_quality_output(&self.speed_lines);
+                    }
+                    ToolEvent::Finished {
+                        exit_code,
+                        cancelled,
+                    } => {
+                        if cancelled {
+                            self.speed_lines.push("--- Speed test cancelled ---".to_string());
+                        } else if let Some(code) = exit_code.filter(|&c| c != 0) {
+                            self.speed_error =
+                                Some(format!("networkQuality exited with status {code}"));
+                        }
+                        self.speed_result = parse_network_quality_output(&self.speed_lines);
+                        finished = true;
+                    }
+                    ToolEvent::Error(e) => {
+                        self.speed_error = Some(e);
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                self.speed_job = None;
+            } else {
+                any_running = true;
+            }
+        }
+
+        if any_running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+
+    /// Loads or refreshes the macOS kernel routing table, applying redaction if enabled.
+    pub fn refresh_routes(&mut self, redact: bool) {
+        self.routes_loaded = true;
+        match query_routing_table() {
+            Ok(mut entries) => {
+                if redact {
+                    redact_routes(&mut entries);
+                }
+                self.routes = entries;
+                self.routes_error = None;
+            }
+            Err(e) => {
+                self.routes_error = Some(e);
+            }
+        }
+    }
+
+    /// Populates representative redacted sample state for automated documentation screenshots.
+    pub fn populate_demo_preview(&mut self, redact: bool) {
+        self.active_tool = ActiveTool::Ping;
+        self.ping_host = "192.0.2.1".to_string();
+        self.ping_stats = PingStats::default();
+        self.ping_lines.clear();
+        let sample_rtts = [
+            11.4, 12.1, 11.8, 14.6, 12.0, 11.5, 13.2, 11.9, 12.4, 11.7,
+        ];
+        self.ping_lines
+            .push("PING 192.0.2.1 (192.0.2.1): 56 data bytes".to_string());
+        for (seq, rtt) in sample_rtts.iter().enumerate() {
+            let line = format!("64 bytes from 192.0.2.1: icmp_seq={seq} ttl=57 time={rtt:.3} ms");
+            self.ping_stats.ingest_line(&line);
+            self.ping_lines.push(line);
+        }
+        self.ping_lines
+            .push("--- 192.0.2.1 ping statistics ---".to_string());
+        self.ping_lines.push(
+            "10 packets transmitted, 10 packets received, 0.0% packet loss".to_string(),
+        );
+        self.refresh_routes(redact);
+    }
+}
+
+fn redact_routes(routes: &mut [RouteEntry]) {
+    for (idx, r) in routes.iter_mut().enumerate() {
+        if r.family == "IPv4" {
+            if !r.destination.starts_with("127")
+                && r.destination != "default"
+                && !r.destination.starts_with("224")
+                && !r.destination.starts_with("255")
+            {
+                r.destination = format!("192.0.2.{}/24", (idx * 8) % 240);
+            }
+            if r.gateway.contains('.') && !r.gateway.starts_with("127.") {
+                r.gateway = "192.0.2.1".to_string();
+            }
+        } else {
+            if r.destination != "default" && r.destination != "::1" && !r.destination.starts_with("ff")
+            {
+                r.destination = format!("2001:db8::{:x}/64", idx + 1);
+            }
+            if r.gateway.contains(':') && r.gateway != "::1" && !r.gateway.starts_with("link#") {
+                r.gateway = format!("2001:db8::fe{:x}", idx + 1);
+            }
+        }
+    }
+}
+
+/// Renders the Tools tab containing Ping, DNS Query, Route Display, Whois, and Speed Test.
+pub fn render_tools_tab(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    redact: bool,
+    state: &mut ToolsViewState,
+) {
+    state.poll_jobs(ctx);
+    ui.spacing_mut().item_spacing.y = 12.0;
+
+    // Sub-tool selector bar
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Network Tools")
+                    .size(15.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(10.0);
+
+            for tool in [
+                ActiveTool::Ping,
+                ActiveTool::Dns,
+                ActiveTool::Route,
+                ActiveTool::Whois,
+                ActiveTool::SpeedTest,
+            ] {
+                let active = state.active_tool == tool;
+                let running = match tool {
+                    ActiveTool::Ping => state.ping_job.is_some(),
+                    ActiveTool::Dns => state.dns_job.is_some(),
+                    ActiveTool::Route => state.trace_job.is_some(),
+                    ActiveTool::Whois => state.whois_job.is_some(),
+                    ActiveTool::SpeedTest => state.speed_job.is_some(),
+                };
+                let label = if running {
+                    format!("{} *", tool.label())
+                } else {
+                    tool.label().to_string()
+                };
+                let btn = egui::Button::new(
+                    egui::RichText::new(label)
+                        .size(12.0)
+                        .strong()
+                        .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                )
+                .fill(if active {
+                    with_alpha(ACCENT_CYAN, 48)
+                } else {
+                    WELL_BG
+                })
+                .stroke(Stroke::new(
+                    if active { 1.2_f32 } else { 1.0_f32 },
+                    if active { ACCENT_CYAN } else { CARD_BORDER },
+                ))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(Vec2::new(108.0, 26.0));
+
+                if ui.add(btn).clicked() {
+                    state.active_tool = tool;
+                    if tool == ActiveTool::Route && !state.routes_loaded {
+                        state.refresh_routes(redact);
+                    }
+                }
+            }
+        });
+    });
+
+    match state.active_tool {
+        ActiveTool::Ping => render_ping_tool(ui, ctx, state),
+        ActiveTool::Dns => render_dns_tool(ui, ctx, state),
+        ActiveTool::Route => render_route_tool(ui, ctx, redact, state),
+        ActiveTool::Whois => render_whois_tool(ui, ctx, state),
+        ActiveTool::SpeedTest => render_speed_test_tool(ui, ctx, state),
+    }
+}
+
+fn render_ping_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState) {
+    let running = state.ping_job.is_some();
+
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+
+        let mut start_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Host / IP:").size(12.0).color(TEXT_SECONDARY));
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.ping_host)
+                    .desired_width(220.0)
+                    .hint_text("1.1.1.1 or apple.com"),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !running {
+                start_clicked = true;
+            }
+
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Count:").size(12.0).color(TEXT_MUTED));
+            for cnt in [
+                PingCount::Four,
+                PingCount::Ten,
+                PingCount::Twenty,
+                PingCount::Continuous,
+            ] {
+                let sel = state.ping_count == cnt;
+                let btn = egui::Button::new(
+                    egui::RichText::new(cnt.label())
+                        .size(11.0)
+                        .color(if sel { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .fill(if sel { with_alpha(ACCENT_BLUE, 55) } else { WELL_BG })
+                .stroke(Stroke::new(1.0_f32, if sel { ACCENT_BLUE } else { CARD_BORDER }));
+                if ui.add(btn).clicked() {
+                    state.ping_count = cnt;
+                }
+            }
+
+            ui.add_space(8.0);
+            if running {
+                if danger_button(ui, "Stop Ping").clicked() {
+                    if let Some(job) = &state.ping_job {
+                        job.cancel();
+                    }
+                }
+                ui.spinner();
+            } else if primary_button(ui, "Run Ping").clicked() {
+                start_clicked = true;
+            }
+        });
+
+        if start_clicked {
+            match validate_host_input(&state.ping_host) {
+                Ok(host) => {
+                    state.ping_error = None;
+                    state.ping_lines.clear();
+                    state.ping_stats = PingStats::default();
+                    let mut args = Vec::new();
+                    if let Some(c) = state.ping_count.count_arg() {
+                        args.push("-c".to_string());
+                        args.push(c.to_string());
+                    }
+                    args.push(host);
+                    let repaint = ctx.clone();
+                    state.ping_job = Some(RunningToolJob::spawn("/sbin/ping", args, move || {
+                        repaint.request_repaint();
+                    }));
+                }
+                Err(msg) => state.ping_error = Some(msg.to_string()),
+            }
+        }
+
+        if let Some(err) = &state.ping_error {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(err).size(11.5).color(ACCENT_RED));
+        }
+
+        ui.add_space(10.0);
+
+        // Summary stats pills
+        let st = &state.ping_stats;
+        ui.horizontal_wrapped(|ui| {
+            draw_pill(
+                ui,
+                ACCENT_CYAN,
+                "Sent / Recv",
+                &format!("{} / {}", st.transmitted, st.received),
+            );
+            draw_pill(
+                ui,
+                if st.loss_pct > 0.0 { ACCENT_RED } else { ACCENT_EMERALD },
+                "Loss",
+                &format!("{:.1}%", st.loss_pct),
+            );
+            if !st.rtt_ms.is_empty() {
+                draw_pill(ui, ACCENT_EMERALD, "Min", &format!("{:.1} ms", st.min_ms));
+                draw_pill(ui, ACCENT_BLUE, "Avg", &format!("{:.1} ms", st.avg_ms));
+                draw_pill(ui, ACCENT_AMBER, "Max", &format!("{:.1} ms", st.max_ms));
+                draw_pill(ui, ACCENT_VIOLET, "Jitter", &format!("{:.1} ms", st.jitter_ms));
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // Live RTT Latency Graph
+        let peak_rtt = st.rtt_ms.iter().copied().fold(0.0f32, f32::max);
+        let max_y = ((peak_rtt * 1.3).max(20.0) / 10.0).ceil() * 10.0;
+        let series = [GraphSeries {
+            name: "RTT Latency",
+            values: &st.rtt_ms,
+            color: ACCENT_CYAN,
+            fill_alpha: 70,
+            stroke_width: 2.0,
+        }];
+        draw_time_series_graph(
+            ui,
+            150.0,
+            max_y,
+            |v| format!("{v:.0} ms"),
+            &series,
+        );
+
+        ui.add_space(10.0);
+        render_console_output(ui, ctx, "ping_console", 230.0, &state.ping_lines, "Click 'Run Ping' to measure live ICMP latency.");
+    });
+}
+
+fn render_dns_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState) {
+    let running = state.dns_job.is_some();
+
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+
+        let mut run_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Domain:").size(12.0).color(TEXT_SECONDARY));
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.dns_domain)
+                    .desired_width(210.0)
+                    .hint_text("apple.com"),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !running {
+                run_clicked = true;
+            }
+
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Server (opt):").size(12.0).color(TEXT_MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.dns_server)
+                    .desired_width(120.0)
+                    .hint_text("System default"),
+            );
+
+            ui.add_space(8.0);
+            if running {
+                if danger_button(ui, "Stop").clicked() {
+                    if let Some(job) = &state.dns_job {
+                        job.cancel();
+                    }
+                }
+                ui.spinner();
+            } else if primary_button(ui, "Run DNS Query").clicked() {
+                run_clicked = true;
+            }
+        });
+
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Record Type:").size(11.5).color(TEXT_MUTED));
+            for rtype in ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SOA", "PTR", "ANY"] {
+                let sel = state.dns_type == rtype;
+                let btn = egui::Button::new(
+                    egui::RichText::new(rtype)
+                        .size(11.0)
+                        .monospace()
+                        .color(if sel { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .fill(if sel { with_alpha(ACCENT_BLUE, 55) } else { WELL_BG })
+                .stroke(Stroke::new(1.0_f32, if sel { ACCENT_BLUE } else { CARD_BORDER }));
+                if ui.add(btn).clicked() {
+                    state.dns_type = rtype.to_string();
+                }
+            }
+        });
+
+        if run_clicked {
+            match validate_host_input(&state.dns_domain) {
+                Ok(domain) => {
+                    let srv_opt = if state.dns_server.trim().is_empty() {
+                        Ok(None)
+                    } else {
+                        validate_host_input(&state.dns_server).map(Some)
+                    };
+                    match srv_opt {
+                        Ok(srv) => {
+                            state.dns_error = None;
+                            state.dns_lines.clear();
+                            state.dns_summary = DnsSummary::default();
+                            let mut args = vec!["+stats".to_string()];
+                            if let Some(s) = srv {
+                                args.push(format!("@{s}"));
+                            }
+                            if state.dns_type == "PTR" {
+                                args.push("-x".to_string());
+                                args.push(domain);
+                            } else {
+                                args.push(domain);
+                                args.push(state.dns_type.clone());
+                            }
+                            let repaint = ctx.clone();
+                            state.dns_job =
+                                Some(RunningToolJob::spawn("/usr/bin/dig", args, move || {
+                                    repaint.request_repaint();
+                                }));
+                        }
+                        Err(e) => state.dns_error = Some(format!("DNS server: {e}")),
+                    }
+                }
+                Err(e) => state.dns_error = Some(e.to_string()),
+            }
+        }
+
+        if let Some(err) = &state.dns_error {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(err).size(11.5).color(ACCENT_RED));
+        }
+
+        // Parsed summary pills + Answers table
+        if state.dns_summary.status.is_some() || !state.dns_summary.answers.is_empty() {
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(st) = &state.dns_summary.status {
+                    let c = if st == "NOERROR" { ACCENT_EMERALD } else { ACCENT_AMBER };
+                    draw_pill(ui, c, "Status", st);
+                }
+                draw_pill(
+                    ui,
+                    ACCENT_CYAN,
+                    "Answers",
+                    &state.dns_summary.answers.len().to_string(),
+                );
+                if let Some(ms) = state.dns_summary.query_time_ms {
+                    draw_pill(ui, ACCENT_BLUE, "Query Time", &format!("{ms} ms"));
+                }
+                if let Some(srv) = &state.dns_summary.server {
+                    draw_pill(ui, ACCENT_VIOLET, "Resolver", srv);
+                }
+            });
+
+            if !state.dns_summary.answers.is_empty() {
+                ui.add_space(8.0);
+                egui::Frame::NONE
+                    .fill(WELL_BG)
+                    .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        egui::Grid::new("dns_answers_grid")
+                            .num_columns(5)
+                            .spacing(Vec2::new(14.0, 5.0))
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for hdr in ["Name", "TTL", "Class", "Type", "Value"] {
+                                    ui.label(
+                                        egui::RichText::new(hdr)
+                                            .size(11.0)
+                                            .strong()
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                }
+                                ui.end_row();
+                                for ans in &state.dns_summary.answers {
+                                    ui.monospace(&ans.name);
+                                    ui.label(
+                                        egui::RichText::new(&ans.ttl)
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&ans.class)
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&ans.rtype)
+                                            .size(11.0)
+                                            .monospace()
+                                            .strong()
+                                            .color(ACCENT_CYAN),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&ans.data)
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        }
+
+        ui.add_space(10.0);
+        render_console_output(
+            ui,
+            ctx,
+            "dns_console",
+            280.0,
+            &state.dns_lines,
+            "Enter a domain and click 'Run DNS Query' to inspect DNS records via dig.",
+        );
+    });
+}
+
+fn render_route_tool(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    redact: bool,
+    state: &mut ToolsViewState,
+) {
+    if !state.routes_loaded {
+        state.refresh_routes(redact);
+    }
+
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label) in [
+                (RouteSubMode::Table, "Routing Table (netstat -rn)"),
+                (RouteSubMode::Traceroute, "Traceroute"),
+            ] {
+                let sel = state.route_mode == mode;
+                let btn = egui::Button::new(
+                    egui::RichText::new(label)
+                        .size(11.5)
+                        .strong()
+                        .color(if sel { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .fill(if sel { with_alpha(ACCENT_BLUE, 55) } else { WELL_BG })
+                .stroke(Stroke::new(1.0_f32, if sel { ACCENT_BLUE } else { CARD_BORDER }));
+                if ui.add(btn).clicked() {
+                    state.route_mode = mode;
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        match state.route_mode {
+            RouteSubMode::Table => render_routing_table_view(ui, redact, state),
+            RouteSubMode::Traceroute => render_traceroute_view(ui, ctx, state),
+        }
+    });
+}
+
+fn render_routing_table_view(ui: &mut Ui, redact: bool, state: &mut ToolsViewState) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.route_filter)
+                .desired_width(220.0)
+                .hint_text("Filter destination, gateway, netif..."),
+        );
+
+        ui.add_space(6.0);
+        for (fam, label) in [
+            (RouteFamilyFilter::All, "All"),
+            (RouteFamilyFilter::Ipv4, "IPv4"),
+            (RouteFamilyFilter::Ipv6, "IPv6"),
+        ] {
+            let sel = state.route_family == fam;
+            let btn = egui::Button::new(
+                egui::RichText::new(label)
+                    .size(11.0)
+                    .color(if sel { TEXT_PRIMARY } else { TEXT_MUTED }),
+            )
+            .fill(if sel { with_alpha(ACCENT_BLUE, 55) } else { WELL_BG })
+            .stroke(Stroke::new(1.0_f32, if sel { ACCENT_BLUE } else { CARD_BORDER }));
+            if ui.add(btn).clicked() {
+                state.route_family = fam;
+            }
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if primary_button(ui, "Refresh Routes").clicked() {
+                state.refresh_routes(redact);
+            }
+            draw_pill(
+                ui,
+                ACCENT_CYAN,
+                "Entries",
+                &state.routes.len().to_string(),
+            );
+        });
+    });
+
+    if let Some(err) = &state.routes_error {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(err).size(11.5).color(ACCENT_RED));
+    }
+
+    ui.add_space(8.0);
+
+    let needle = state.route_filter.trim().to_lowercase();
+    let filtered: Vec<&RouteEntry> = state
+        .routes
+        .iter()
+        .filter(|r| match state.route_family {
+            RouteFamilyFilter::All => true,
+            RouteFamilyFilter::Ipv4 => r.family == "IPv4",
+            RouteFamilyFilter::Ipv6 => r.family == "IPv6",
+        })
+        .filter(|r| {
+            needle.is_empty()
+                || r.destination.to_lowercase().contains(&needle)
+                || r.gateway.to_lowercase().contains(&needle)
+                || r.flags.to_lowercase().contains(&needle)
+                || r.netif.to_lowercase().contains(&needle)
+        })
+        .collect();
+
+    egui::Frame::NONE
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::both()
+                .id_salt("route_table_scroll")
+                .max_height(430.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No matching routing table entries.")
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                        return;
+                    }
+                    egui::Grid::new("kernel_routes_grid")
+                        .num_columns(6)
+                        .spacing(Vec2::new(16.0, 5.0))
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for hdr in ["Family", "Destination", "Gateway", "Flags", "Netif", "Expire"]
+                            {
+                                ui.label(
+                                    egui::RichText::new(hdr)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(TEXT_SECONDARY),
+                                );
+                            }
+                            ui.end_row();
+                            for r in filtered {
+                                ui.label(
+                                    egui::RichText::new(r.family)
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(if r.family == "IPv4" {
+                                            ACCENT_CYAN
+                                        } else {
+                                            ACCENT_VIOLET
+                                        }),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&r.destination)
+                                        .size(11.0)
+                                        .monospace()
+                                        .strong()
+                                        .color(if r.destination == "default" {
+                                            ACCENT_EMERALD
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&r.gateway)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&r.flags)
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&r.netif)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(ACCENT_BLUE),
+                                );
+                                ui.label(
+                                    egui::RichText::new(if r.expire.is_empty() {
+                                        "—"
+                                    } else {
+                                        &r.expire
+                                    })
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+}
+
+fn render_traceroute_view(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState) {
+    let running = state.trace_job.is_some();
+    let mut run_clicked = false;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Target:").size(12.0).color(TEXT_SECONDARY));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut state.trace_host)
+                .desired_width(210.0)
+                .hint_text("1.1.1.1 or apple.com"),
+        );
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !running {
+            run_clicked = true;
+        }
+
+        ui.label(egui::RichText::new("Max Hops:").size(11.5).color(TEXT_MUTED));
+        for hops in [15u32, 20, 30] {
+            let sel = state.trace_max_hops == hops;
+            let btn = egui::Button::new(
+                egui::RichText::new(hops.to_string())
+                    .size(11.0)
+                    .color(if sel { TEXT_PRIMARY } else { TEXT_MUTED }),
+            )
+            .fill(if sel { with_alpha(ACCENT_BLUE, 55) } else { WELL_BG })
+            .stroke(Stroke::new(1.0_f32, if sel { ACCENT_BLUE } else { CARD_BORDER }));
+            if ui.add(btn).clicked() {
+                state.trace_max_hops = hops;
+            }
+        }
+
+        ui.checkbox(
+            &mut state.trace_resolve,
+            egui::RichText::new("Resolve hostnames")
+                .size(11.5)
+                .color(TEXT_SECONDARY),
+        );
+
+        ui.add_space(6.0);
+        if running {
+            if danger_button(ui, "Stop").clicked() {
+                if let Some(job) = &state.trace_job {
+                    job.cancel();
+                }
+            }
+            ui.spinner();
+        } else if primary_button(ui, "Run Traceroute").clicked() {
+            run_clicked = true;
+        }
+    });
+
+    if run_clicked {
+        match validate_host_input(&state.trace_host) {
+            Ok(host) => {
+                state.trace_error = None;
+                state.trace_lines.clear();
+                let mut args = vec!["-m".to_string(), state.trace_max_hops.to_string()];
+                if !state.trace_resolve {
+                    args.push("-n".to_string());
+                }
+                args.push(host);
+                let repaint = ctx.clone();
+                state.trace_job = Some(RunningToolJob::spawn(
+                    "/usr/sbin/traceroute",
+                    args,
+                    move || {
+                        repaint.request_repaint();
+                    },
+                ));
+            }
+            Err(e) => state.trace_error = Some(e.to_string()),
+        }
+    }
+
+    if let Some(err) = &state.trace_error {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(err).size(11.5).color(ACCENT_RED));
+    }
+
+    ui.add_space(8.0);
+    render_console_output(
+        ui,
+        ctx,
+        "traceroute_console",
+        380.0,
+        &state.trace_lines,
+        "Click 'Run Traceroute' to trace network hops to the destination host.",
+    );
+}
+
+fn render_whois_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState) {
+    let running = state.whois_job.is_some();
+
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+
+        let mut run_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Domain or IP:")
+                    .size(12.0)
+                    .color(TEXT_SECONDARY),
+            );
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.whois_query)
+                    .desired_width(230.0)
+                    .hint_text("apple.com or 1.1.1.1"),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !running {
+                run_clicked = true;
+            }
+
+            ui.add_space(6.0);
+            if running {
+                if danger_button(ui, "Stop").clicked() {
+                    if let Some(job) = &state.whois_job {
+                        job.cancel();
+                    }
+                }
+                ui.spinner();
+            } else if primary_button(ui, "Whois Lookup").clicked() {
+                run_clicked = true;
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.whois_filter)
+                        .desired_width(180.0)
+                        .hint_text("Filter output..."),
+                );
+            });
+        });
+
+        if run_clicked {
+            match validate_host_input(&state.whois_query) {
+                Ok(target) => {
+                    state.whois_error = None;
+                    state.whois_lines.clear();
+                    state.whois_highlights = WhoisHighlights::default();
+                    let repaint = ctx.clone();
+                    state.whois_job = Some(RunningToolJob::spawn(
+                        "/usr/bin/whois",
+                        vec![target],
+                        move || {
+                            repaint.request_repaint();
+                        },
+                    ));
+                }
+                Err(e) => state.whois_error = Some(e.to_string()),
+            }
+        }
+
+        if let Some(err) = &state.whois_error {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(err).size(11.5).color(ACCENT_RED));
+        }
+
+        if !state.whois_highlights.fields.is_empty() {
+            ui.add_space(10.0);
+            egui::Frame::NONE
+                .fill(WELL_BG)
+                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new("Registration Highlights")
+                            .size(11.5)
+                            .strong()
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(5.0);
+                    egui::Grid::new("whois_highlights_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(14.0, 4.0))
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for (k, v) in &state.whois_highlights.fields {
+                                ui.label(egui::RichText::new(k).size(11.0).color(TEXT_MUTED));
+                                ui.label(
+                                    egui::RichText::new(v)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
+
+        ui.add_space(10.0);
+        let needle = state.whois_filter.trim().to_lowercase();
+        let display_lines: Vec<String> = if needle.is_empty() {
+            state.whois_lines.clone()
+        } else {
+            state
+                .whois_lines
+                .iter()
+                .filter(|l| l.to_lowercase().contains(&needle))
+                .cloned()
+                .collect()
+        };
+        render_console_output(
+            ui,
+            ctx,
+            "whois_console",
+            310.0,
+            &display_lines,
+            "Enter a domain name or IP address and click 'Whois Lookup'.",
+        );
+    });
+}
+
+fn render_speed_test_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState) {
+    let running = state.speed_job.is_some();
+
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("macOS Native Speed Test (networkQuality)")
+                    .size(13.5)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut state.speed_sequential,
+                egui::RichText::new("Sequential (-s)")
+                    .size(11.5)
+                    .color(TEXT_SECONDARY),
+            )
+            .on_hover_text("Run download and upload sequentially instead of in parallel.");
+
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Interface (opt):").size(11.5).color(TEXT_MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.speed_interface)
+                    .desired_width(72.0)
+                    .hint_text("Auto"),
+            );
+
+            ui.add_space(8.0);
+            if running {
+                if danger_button(ui, "Cancel Test").clicked() {
+                    if let Some(job) = &state.speed_job {
+                        job.cancel();
+                    }
+                }
+                ui.spinner();
+                if let Some(job) = &state.speed_job {
+                    ui.label(
+                        egui::RichText::new(format!("Testing... {:.0}s", job.elapsed_secs()))
+                            .size(11.5)
+                            .monospace()
+                            .color(ACCENT_CYAN),
+                    );
+                }
+            } else if primary_button(ui, "Run Speed Test").clicked() {
+                let iface_res = if state.speed_interface.trim().is_empty() {
+                    Ok(None)
+                } else {
+                    validate_host_input(&state.speed_interface).map(Some)
+                };
+                match iface_res {
+                    Ok(iface) => {
+                        state.speed_error = None;
+                        state.speed_lines.clear();
+                        state.speed_result = SpeedTestResult::default();
+                        let mut args = vec!["-v".to_string()];
+                        if state.speed_sequential {
+                            args.push("-s".to_string());
+                        }
+                        if let Some(i) = iface {
+                            args.push("-I".to_string());
+                            args.push(i);
+                        }
+                        let repaint = ctx.clone();
+                        state.speed_job = Some(RunningToolJob::spawn(
+                            "/usr/bin/networkQuality",
+                            args,
+                            move || {
+                                repaint.request_repaint();
+                            },
+                        ));
+                    }
+                    Err(e) => state.speed_error = Some(format!("Interface: {e}")),
+                }
+            }
+        });
+
+        if let Some(err) = &state.speed_error {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(err).size(11.5).color(ACCENT_RED));
+        }
+
+        ui.add_space(12.0);
+
+        // 4 Visual Speed & Responsiveness Gauge Cards
+        let res = &state.speed_result;
+        ui.columns(4, |cols| {
+            let dl = res.download_mbps.unwrap_or(0.0);
+            render_speed_gauge_card(
+                &mut cols[0],
+                "Download",
+                if res.download_mbps.is_some() {
+                    format!("{dl:.1} Mbps")
+                } else {
+                    "—".to_string()
+                },
+                (dl as f32 / 1000.0).clamp(0.0, 1.0),
+                ACCENT_CYAN,
+                res.interface_name
+                    .as_deref()
+                    .map(|i| format!("Interface: {i}"))
+                    .unwrap_or_else(|| "Downlink capacity".to_string()),
+            );
+
+            let ul = res.upload_mbps.unwrap_or(0.0);
+            render_speed_gauge_card(
+                &mut cols[1],
+                "Upload",
+                if res.upload_mbps.is_some() {
+                    format!("{ul:.1} Mbps")
+                } else {
+                    "—".to_string()
+                },
+                (ul as f32 / 1000.0).clamp(0.0, 1.0),
+                ACCENT_AMBER,
+                "Uplink capacity".to_string(),
+            );
+
+            let rpm = res.responsiveness_rpm.unwrap_or(0);
+            let rpm_color = match res.responsiveness_rating.as_deref() {
+                Some("High") => ACCENT_EMERALD,
+                Some("Medium") => ACCENT_AMBER,
+                Some("Low") => ACCENT_RED,
+                _ => ACCENT_VIOLET,
+            };
+            render_speed_gauge_card(
+                &mut cols[2],
+                "Responsiveness",
+                if res.responsiveness_rpm.is_some() {
+                    format!("{rpm} RPM")
+                } else {
+                    "—".to_string()
+                },
+                (rpm as f32 / 3000.0).clamp(0.0, 1.0),
+                rpm_color,
+                res.responsiveness_rating
+                    .clone()
+                    .unwrap_or_else(|| "Round-trips/min".to_string()),
+            );
+
+            let lat_text = match (res.idle_latency_ms, res.loaded_latency_ms) {
+                (Some(idle), Some(loaded)) => format!("{idle:.1} / {loaded:.1} ms"),
+                (Some(idle), None) => format!("{idle:.1} ms"),
+                (None, Some(loaded)) => format!("{loaded:.1} ms"),
+                (None, None) => "—".to_string(),
+            };
+            let lat_val = res
+                .idle_latency_ms
+                .or(res.loaded_latency_ms)
+                .unwrap_or(0.0) as f32;
+            let lat_quality = if lat_val > 0.0 {
+                (1.0 - (lat_val / 150.0).min(1.0)).max(0.08)
+            } else {
+                0.0
+            };
+            render_speed_gauge_card(
+                &mut cols[3],
+                "Idle / Loaded Latency",
+                lat_text,
+                lat_quality,
+                if lat_val > 80.0 {
+                    ACCENT_ORANGE
+                } else {
+                    ACCENT_BLUE
+                },
+                "Lower is better".to_string(),
+            );
+        });
+
+        ui.add_space(12.0);
+        render_console_output(
+            ui,
+            ctx,
+            "speed_console",
+            280.0,
+            &state.speed_lines,
+            "Click 'Run Speed Test' to measure Download, Upload, and Responsiveness (RPM) via Apple's native networkQuality tool (~10-15s).",
+        );
+    });
+}
+
+fn render_speed_gauge_card(
+    ui: &mut Ui,
+    title: &str,
+    value: String,
+    fill_frac: f32,
+    accent: egui::Color32,
+    subtitle: String,
+) {
+    egui::Frame::NONE
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(title)
+                    .size(11.5)
+                    .strong()
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(value)
+                    .size(18.0)
+                    .monospace()
+                    .strong()
+                    .color(accent),
+            );
+            ui.add_space(6.0);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CornerRadius::same(4), HEADER_BG);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, CARD_BORDER),
+                StrokeKind::Inside,
+            );
+            let w = (rect.width() - 2.0) * fill_frac.clamp(0.0, 1.0);
+            if w > 1.0 {
+                let fill = Rect::from_min_max(
+                    Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+                    Pos2::new(rect.left() + 1.0 + w, rect.bottom() - 1.0),
+                );
+                painter.rect_filled(fill, CornerRadius::same(3), accent);
+            }
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(subtitle).size(10.5).color(TEXT_MUTED));
+        });
+}
+
+fn render_console_output(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    salt: &str,
+    height: f32,
+    lines: &[String],
+    empty_hint: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Output")
+                .size(11.5)
+                .strong()
+                .color(TEXT_SECONDARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !lines.is_empty() && ui.small_button("Copy Output").clicked() {
+                ctx.copy_text(lines.join("\n"));
+            }
+            ui.label(
+                egui::RichText::new(format!("{} lines", lines.len()))
+                    .size(10.5)
+                    .monospace()
+                    .color(TEXT_MUTED),
+            );
+        });
+    });
+    ui.add_space(4.0);
+
+    egui::Frame::NONE
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::both()
+                .id_salt(salt)
+                .max_height(height)
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if lines.is_empty() {
+                        ui.label(
+                            egui::RichText::new(empty_hint)
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                    } else {
+                        for line in lines {
+                            ui.label(
+                                egui::RichText::new(line)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(TEXT_PRIMARY),
+                            );
+                        }
+                    }
+                });
+        });
+}
+
+fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .size(11.5)
+            .strong()
+            .color(TEXT_PRIMARY),
+    )
+    .fill(with_alpha(ACCENT_BLUE, 60))
+    .stroke(Stroke::new(1.0_f32, ACCENT_BLUE));
+    ui.add(btn)
+}
+
+fn danger_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .size(11.5)
+            .strong()
+            .color(ACCENT_RED),
+    )
+    .fill(with_alpha(ACCENT_RED, 40))
+    .stroke(Stroke::new(1.0_f32, ACCENT_RED));
+    ui.add(btn)
+}

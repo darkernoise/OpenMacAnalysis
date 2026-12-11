@@ -26,6 +26,7 @@ pub mod network_view;
 pub mod processes_view;
 pub mod sysinfo_view;
 pub mod theme;
+pub mod tools_view;
 pub mod widgets;
 
 use std::fs::File;
@@ -49,6 +50,7 @@ use crate::metrics::{
 use network_view::{NetworkViewState, render_network_tab};
 use processes_view::{ProcessesViewState, render_processes_tab};
 use sysinfo_view::{SysInfoViewState, render_sysinfo_tab};
+use tools_view::{ToolsViewState, render_tools_tab};
 use theme::{
     ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ORANGE, ACCENT_RED,
     ACCENT_VIOLET, CARD_BORDER, HEADER_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
@@ -70,6 +72,8 @@ pub enum ToolSection {
     Network,
     /// Full macOS system process dependency tree and per-process diagnostics.
     Processes,
+    /// Built-in network diagnostic tools (Ping, DNS Query, Route Display, Whois, Speed Test).
+    Tools,
 }
 
 impl ToolSection {
@@ -79,6 +83,7 @@ impl ToolSection {
             ToolSection::SystemInfo => "System Information",
             ToolSection::Network => "Network",
             ToolSection::Processes => "Processes",
+            ToolSection::Tools => "Tools",
         }
     }
 }
@@ -142,6 +147,7 @@ pub struct OpenMacApp {
     process_collector: ProcessCollector,
     process_snapshot: Option<ProcessSnapshot>,
     processes_state: ProcessesViewState,
+    tools_state: ToolsViewState,
     capture_queue: Option<CaptureQueue>,
     theme_initialized: bool,
 }
@@ -157,15 +163,17 @@ impl OpenMacApp {
         let mut process_snapshot = None;
         let mut sysinfo_state = SysInfoViewState::default();
         let mut processes_state = ProcessesViewState::default();
+        let mut tools_state = ToolsViewState::default();
         let mut capture_queue = None;
 
         if let Some(dir) = cfg.capture_dir {
             let _ = std::fs::create_dir_all(&dir);
-            // Warm up history graphs with real live samples so curves look populated.
-            let _ = process_collector.sample();
+            // Warm up history graphs (including per-process stacked history) with real live samples.
+            let mut ps = process_collector.sample();
             for _ in 0..24 {
                 std::thread::sleep(Duration::from_millis(90));
                 snapshot = engine.sample();
+                ps = process_collector.sample();
             }
             if cfg.redact {
                 redact_system_snapshot(&mut snapshot);
@@ -183,12 +191,12 @@ impl OpenMacApp {
             }
             sysinfo = Some(si);
 
-            let mut ps = process_collector.sample();
             if cfg.redact {
                 redact_process_snapshot(&mut ps);
             }
             processes_state.selected_pid = Some(std::process::id() as i32);
             process_snapshot = Some(ps);
+            tools_state.populate_demo_preview(cfg.redact);
 
             capture_queue = Some(CaptureQueue {
                 dir,
@@ -197,6 +205,7 @@ impl OpenMacApp {
                     (ToolSection::SystemInfo, "02-system-information.png"),
                     (ToolSection::Network, "03-network.png"),
                     (ToolSection::Processes, "04-processes.png"),
+                    (ToolSection::Tools, "05-tools.png"),
                 ],
                 current_idx: 0,
                 settle_frames: 6,
@@ -221,6 +230,7 @@ impl OpenMacApp {
             process_collector,
             process_snapshot,
             processes_state,
+            tools_state,
             capture_queue,
             theme_initialized: false,
         }
@@ -390,6 +400,7 @@ impl OpenMacApp {
                         ToolSection::SystemInfo,
                         ToolSection::Network,
                         ToolSection::Processes,
+                        ToolSection::Tools,
                     ] {
                         let active = self.active_section == tab;
                         let fill = if active {
@@ -1110,6 +1121,9 @@ impl eframe::App for OpenMacApp {
                                         &mut self.processes_state,
                                     );
                                 }
+                            }
+                            ToolSection::Tools => {
+                                render_tools_tab(ui, ctx, self.redact, &mut self.tools_state);
                             }
                         }
                     });

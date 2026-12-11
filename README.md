@@ -15,8 +15,11 @@ Native Apple Silicon (`arm64`) macOS system analysis and utility suite written i
 ### 3. Network — Wireless Connection Speed Graph, Radio & Interface Details
 ![Network and Wireless Speed](docs/screenshots/03-network.png)
 
-### 4. Processes — Full System Dependency Tree & Diagnostics Inspector
+### 4. Processes — Stacked Resource Usage Chart, Dependency Tree & Diagnostics Inspector
 ![Processes Dependency Tree](docs/screenshots/04-processes.png)
+
+### 5. Tools — Ping, DNS Query, Route Display, Whois & Native Speed Test
+![Network Diagnostic Tools](docs/screenshots/05-tools.png)
 
 ## Features
 
@@ -34,9 +37,15 @@ Native Apple Silicon (`arm64`) macOS system analysis and utility suite written i
   - Wireless radio telemetry (PHY standard, channel/band/width, RSSI/noise/SNR, security) and Routing/DNS summary
   - Network interfaces overview (IPv4/IPv6, MAC, MTU, live transfer rates, cumulative traffic, and errors)
 - **Processes**
-  - Full macOS system process dependency tree (`sysctl KERN_PROC_ALL`, `libproc`, `rusage_info_v4`) with parent-child hierarchy and optional subtree CPU/Memory rollups
-  - Columns for Process Tree, PID, PPID, CPU %, Memory, Threads, Open FDs, State, User, Disk R/W, and Process Age
+  - Top rolling stacked area chart driven by the selected resource metric (`CPU %`, `Memory`, `Threads`, `FDs`, `Disk R/W`) showing the top consuming processes plus an `"Other"` rollup band with clickable legend pills
+  - Full macOS system process dependency tree (`sysctl KERN_PROC_ALL`, `libproc`, `rusage_info_v4`) with parent-child hierarchy, clickable ascending/descending sorting on all 11 columns, and optional subtree CPU/Memory rollups
   - Detailed per-process diagnostics inspector (executable path, physical footprint & peak, RSS/VSZ, wired memory, page faults/pageins/CoW, syscalls, context switches, disk I/O rates, energy wakeups, and clickable parent/child dependency links)
+- **Tools**
+  - **Ping**: Live streaming ICMP probe (`/sbin/ping`) with real-time RTT latency graph and Min / Avg / Max / Jitter / Loss stats
+  - **DNS Query**: Record lookups (`A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `PTR`, `ANY`) via `/usr/bin/dig` with structured Answers table and optional custom resolver
+  - **Route Display**: Filterable IPv4/IPv6 kernel routing table (`/usr/sbin/netstat -rn`) plus live streaming `/usr/sbin/traceroute`
+  - **Whois**: Domain & IP `/usr/bin/whois` lookups with extracted registration highlights and live output filtering
+  - **Network Speed Test**: Native macOS `/usr/bin/networkQuality` test with visual Download Mbps, Upload Mbps, Responsiveness (RPM), and Idle/Loaded Latency gauges
 - **Privacy Redaction Mode**
   - Launch with `--redact` to safely share live views or bug reports with serial numbers, hardware UUIDs, hostnames, IP/MAC addresses, Wi-Fi SSIDs, and local usernames masked.
 
@@ -45,9 +54,9 @@ Native Apple Silicon (`arm64`) macOS system analysis and utility suite written i
 - `build.rs` — Links native macOS frameworks (`IOKit`, `CoreFoundation`, `CoreWLAN`, `Foundation`, `objc`).
 - `scripts/bundle_app.sh` — Builds an optimized Apple Silicon release binary and bundles `dist/OpenMacAnalysis.app`.
 - `src/main.rs` — Application entry point, CLI flags (`--redact`, `--capture-screenshots`), and native macOS window viewport setup.
-- `src/metrics/` — Native macOS telemetry collectors (`cpu`, `gpu`, `memory`, `disk`, `sysinfo`, `network`, `processes`, `redact`, and `iokit` FFI helpers).
-- `src/ui/` — Dashboard UI shell (`mod`), dark theme (`theme`), reusable charts & core tiles (`widgets`), System Information tab (`sysinfo_view`), Network tab (`network_view`), and Processes tab (`processes_view`).
-- `docs/screenshots/` — Redacted screenshots of all four application tabs.
+- `src/metrics/` — Native macOS telemetry collectors (`cpu`, `gpu`, `memory`, `disk`, `sysinfo`, `network`, `processes`, `tools`, `redact`, and `iokit` FFI helpers).
+- `src/ui/` — Dashboard UI shell (`mod`), dark theme (`theme`), reusable charts & core tiles (`widgets`), System Information tab (`sysinfo_view`), Network tab (`network_view`), Processes tab (`processes_view`), and Tools tab (`tools_view`).
+- `docs/screenshots/` — Redacted screenshots of all five application tabs.
 
 ## Build & Run
 

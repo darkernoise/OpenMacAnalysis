@@ -435,3 +435,224 @@ pub fn draw_mini_sparkline(ui: &mut Ui, size: Vec2, values: &[f32], color: Color
 
     painter.add(Shape::line(pts, Stroke::new(1.4_f32, color)));
 }
+
+/// Descriptor for one layer inside [`draw_stacked_area_graph`].
+pub struct StackedSeries<'a> {
+    /// Display label for tooltips (e.g. `"WindowServer (417)"` or `"Other (980)"`).
+    pub name: &'a str,
+    /// Per-tick non-negative values (oldest to newest), aligned across all layers.
+    pub values: &'a [f32],
+    /// Band fill and top-edge highlight color.
+    pub color: Color32,
+}
+
+/// Draws a rolling multi-process stacked area chart where each series is stacked
+/// cumulatively on top of the previous series so total height equals total usage.
+pub fn draw_stacked_area_graph(
+    ui: &mut Ui,
+    height: f32,
+    max_y: f32,
+    y_formatter: impl Fn(f32) -> String,
+    layers: &[StackedSeries<'_>],
+) {
+    let desired = Vec2::new(ui.available_width(), height);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    let corner = CornerRadius::same(8);
+    painter.rect_filled(rect, corner, WELL_BG);
+    painter.rect_stroke(rect, corner, Stroke::new(1.0_f32, CARD_BORDER), StrokeKind::Inside);
+
+    let left_pad = 68.0;
+    let right_pad = 12.0;
+    let top_pad = 12.0;
+    let bottom_pad = 16.0;
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + left_pad, rect.top() + top_pad),
+        Pos2::new(rect.right() - right_pad, rect.bottom() - bottom_pad),
+    );
+    if plot.width() <= 10.0 || plot.height() <= 10.0 {
+        return;
+    }
+
+    let safe_max_y = max_y.max(0.001);
+
+    // Horizontal grid lines (0%, 25%, 50%, 75%, 100% of max_y)
+    let ticks = 4usize;
+    for i in 0..=ticks {
+        let frac = i as f32 / ticks as f32;
+        let y = plot.bottom() - frac * plot.height();
+        let line_color = if i == 0 { CARD_BORDER } else { GRID_LINE };
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(1.0_f32, line_color),
+        );
+        painter.text(
+            Pos2::new(plot.left() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            y_formatter(frac * safe_max_y),
+            FontId::monospace(10.0),
+            TEXT_MUTED,
+        );
+    }
+
+    let n = layers.iter().map(|l| l.values.len()).max().unwrap_or(0);
+    if n == 0 || layers.is_empty() {
+        painter.text(
+            plot.center(),
+            Align2::CENTER_CENTER,
+            "Collecting process history...",
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+        return;
+    }
+
+    let slots = n.max(2);
+    let mut cumulative = vec![0.0f32; n];
+    // Keep top curve positions per layer for endpoint markers and hover circles.
+    let mut layer_top_ys: Vec<Vec<f32>> = Vec::with_capacity(layers.len());
+    let mut xs = Vec::with_capacity(n);
+    for i in 0..n {
+        let slot = slots - n + i;
+        xs.push(plot.left() + (slot as f32 / (slots - 1) as f32) * plot.width());
+    }
+
+    for layer in layers {
+        let mut bot_pts = Vec::with_capacity(n);
+        let mut top_pts = Vec::with_capacity(n);
+        let mut top_ys = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let v = layer.values.get(i).copied().unwrap_or(0.0).max(0.0);
+            let bot_val = cumulative[i];
+            let top_val = bot_val + v;
+            cumulative[i] = top_val;
+
+            let y_bot = plot.bottom() - (bot_val / safe_max_y).clamp(0.0, 1.0) * plot.height();
+            let y_top = plot.bottom() - (top_val / safe_max_y).clamp(0.0, 1.0) * plot.height();
+            bot_pts.push(Pos2::new(xs[i], y_bot));
+            top_pts.push(Pos2::new(xs[i], y_top));
+            top_ys.push(y_top);
+        }
+
+        if n >= 2 {
+            let mut mesh = Mesh::default();
+            let top_col = with_alpha(layer.color, 132);
+            let bot_col = with_alpha(layer.color, 68);
+            for i in 0..n {
+                let base_i = (i * 2) as u32;
+                mesh.vertices.push(Vertex {
+                    pos: top_pts[i],
+                    uv: Pos2::ZERO,
+                    color: top_col,
+                });
+                mesh.vertices.push(Vertex {
+                    pos: bot_pts[i],
+                    uv: Pos2::ZERO,
+                    color: bot_col,
+                });
+                if i + 1 < n {
+                    mesh.indices.extend_from_slice(&[
+                        base_i,
+                        base_i + 1,
+                        base_i + 2,
+                        base_i + 1,
+                        base_i + 3,
+                        base_i + 2,
+                    ]);
+                }
+            }
+            painter.add(Shape::mesh(mesh));
+            painter.add(Shape::line(
+                top_pts.clone(),
+                Stroke::new(1.35_f32, with_alpha(layer.color, 225)),
+            ));
+        }
+
+        if let Some(&last) = top_pts.last() {
+            painter.circle_filled(last, 2.6, layer.color);
+        }
+
+        layer_top_ys.push(top_ys);
+    }
+
+    // Interactive hover vertical guide + stacked process breakdown tooltip
+    if let Some(hover_pos) = response.hover_pos() {
+        if plot.contains(hover_pos) {
+            let t = ((hover_pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
+            let hovered_slot = (t * (slots - 1) as f32).round() as usize;
+            let start_slot = slots - n;
+            if hovered_slot >= start_slot && hovered_slot - start_slot < n {
+                let sample_idx = hovered_slot - start_slot;
+                let guide_x = xs[sample_idx];
+                painter.line_segment(
+                    [Pos2::new(guide_x, plot.top()), Pos2::new(guide_x, plot.bottom())],
+                    Stroke::new(1.0_f32, with_alpha(TEXT_SECONDARY, 120)),
+                );
+
+                for (layer_idx, layer) in layers.iter().enumerate() {
+                    let y = layer_top_ys[layer_idx][sample_idx];
+                    painter.circle_filled(Pos2::new(guide_x, y), 3.3, layer.color);
+                }
+
+                let total_at_idx = cumulative[sample_idx];
+                response.on_hover_ui_at_pointer(|ui| {
+                    ui.set_min_width(210.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Total")
+                                .size(11.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(y_formatter(total_at_idx))
+                                    .size(11.5)
+                                    .monospace()
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                        });
+                    });
+                    ui.separator();
+                    // Display top-most band first to mirror the visual vertical stack.
+                    for layer in layers.iter().rev() {
+                        let val = layer.values.get(sample_idx).copied().unwrap_or(0.0);
+                        if val <= 0.0001 {
+                            continue;
+                        }
+                        let share = if total_at_idx > 0.0001 {
+                            (val / total_at_idx * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3.2, layer.color);
+                            ui.label(
+                                egui::RichText::new(layer.name)
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} ({:.0}%)",
+                                        y_formatter(val),
+                                        share
+                                    ))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(TEXT_PRIMARY),
+                                );
+                            });
+                        });
+                    }
+                });
+            }
+        }
+    }
+}

@@ -27,7 +27,7 @@
 //! a restricted sandbox, root-owned processes whose `libproc` calls return
 //! `EPERM` are additionally enriched via `/bin/ps` for live `%cpu` and `rss`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CStr;
 use std::mem::size_of;
 use std::os::raw::{c_char, c_int, c_void};
@@ -200,30 +200,100 @@ impl ProcessState {
     }
 }
 
+/// Sort direction for ordering process tree siblings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortDirection {
+    /// Lowest / A-to-Z first.
+    Ascending,
+    /// Highest / Z-to-A first.
+    Descending,
+}
+
+impl SortDirection {
+    /// Returns the opposite sort direction.
+    pub fn toggle(self) -> Self {
+        match self {
+            SortDirection::Ascending => SortDirection::Descending,
+            SortDirection::Descending => SortDirection::Ascending,
+        }
+    }
+
+    /// Returns a compact ASCII direction indicator (`"^"` or `"v"`).
+    pub fn indicator(self) -> &'static str {
+        match self {
+            SortDirection::Ascending => "^",
+            SortDirection::Descending => "v",
+        }
+    }
+
+    /// Returns a short display label (`"Asc"` or `"Desc"`).
+    pub fn label(self) -> &'static str {
+        match self {
+            SortDirection::Ascending => "Asc",
+            SortDirection::Descending => "Desc",
+        }
+    }
+}
+
 /// Sort key for ordering sibling nodes within each level of the process dependency tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessSortKey {
-    /// Sort descending by live CPU percentage (or subtree CPU when rollup is enabled).
-    Cpu,
-    /// Sort descending by physical memory footprint / RSS.
-    Memory,
-    /// Sort ascending by numeric Process ID.
-    Pid,
-    /// Sort alphabetically by process name.
+    /// Sort by process name.
     Name,
-    /// Sort descending by thread count.
+    /// Sort by numeric Process ID.
+    Pid,
+    /// Sort by Parent Process ID.
+    Ppid,
+    /// Sort by live CPU percentage (or subtree CPU when rollup is enabled).
+    Cpu,
+    /// Sort by physical memory footprint / RSS (or subtree memory when rollup is enabled).
+    Memory,
+    /// Sort by thread count.
     Threads,
+    /// Sort by open file descriptor count.
+    OpenFiles,
+    /// Sort by process lifecycle state.
+    State,
+    /// Sort by owner username.
+    User,
+    /// Sort by live Disk I/O rate (falling back to cumulative read + write bytes).
+    DiskIo,
+    /// Sort by process age / uptime.
+    Age,
 }
 
 impl ProcessSortKey {
     /// Returns a human-readable label for sort controls.
     pub fn label(self) -> &'static str {
         match self {
+            ProcessSortKey::Name => "Name",
+            ProcessSortKey::Pid => "PID",
+            ProcessSortKey::Ppid => "PPID",
             ProcessSortKey::Cpu => "CPU %",
             ProcessSortKey::Memory => "Memory",
-            ProcessSortKey::Pid => "PID",
-            ProcessSortKey::Name => "Name",
             ProcessSortKey::Threads => "Threads",
+            ProcessSortKey::OpenFiles => "FDs",
+            ProcessSortKey::State => "State",
+            ProcessSortKey::User => "User",
+            ProcessSortKey::DiskIo => "Disk R/W",
+            ProcessSortKey::Age => "Age",
+        }
+    }
+
+    /// Returns the natural initial sort direction when first selecting this column.
+    pub fn default_direction(self) -> SortDirection {
+        match self {
+            ProcessSortKey::Name
+            | ProcessSortKey::Pid
+            | ProcessSortKey::Ppid
+            | ProcessSortKey::State
+            | ProcessSortKey::User => SortDirection::Ascending,
+            ProcessSortKey::Cpu
+            | ProcessSortKey::Memory
+            | ProcessSortKey::Threads
+            | ProcessSortKey::OpenFiles
+            | ProcessSortKey::DiskIo
+            | ProcessSortKey::Age => SortDirection::Descending,
         }
     }
 }
@@ -352,41 +422,18 @@ impl ProcessNode {
         self.subtree_memory_bytes = mem;
     }
 
-    /// Recursively sorts child nodes by `sort_key` (optionally using subtree rollups).
-    pub fn sort_children(&mut self, sort_key: ProcessSortKey, use_subtree: bool) {
+    /// Recursively sorts child nodes by `sort_key` and `direction` (optionally using subtree rollups).
+    pub fn sort_children(
+        &mut self,
+        sort_key: ProcessSortKey,
+        direction: SortDirection,
+        use_subtree: bool,
+    ) {
         for child in &mut self.children {
-            child.sort_children(sort_key, use_subtree);
+            child.sort_children(sort_key, direction, use_subtree);
         }
-        self.children.sort_by(|a, b| {
-            let ord = match sort_key {
-                ProcessSortKey::Cpu => {
-                    let ca = if use_subtree { a.subtree_cpu_pct } else { a.info.cpu_pct };
-                    let cb = if use_subtree { b.subtree_cpu_pct } else { b.info.cpu_pct };
-                    cb.total_cmp(&ca)
-                }
-                ProcessSortKey::Memory => {
-                    let ma = if use_subtree {
-                        a.subtree_memory_bytes
-                    } else {
-                        a.info.memory_bytes
-                    };
-                    let mb = if use_subtree {
-                        b.subtree_memory_bytes
-                    } else {
-                        b.info.memory_bytes
-                    };
-                    mb.cmp(&ma)
-                }
-                ProcessSortKey::Pid => a.info.pid.cmp(&b.info.pid),
-                ProcessSortKey::Name => a
-                    .info
-                    .name
-                    .to_lowercase()
-                    .cmp(&b.info.name.to_lowercase()),
-                ProcessSortKey::Threads => b.info.threads.cmp(&a.info.threads),
-            };
-            ord.then_with(|| a.info.pid.cmp(&b.info.pid))
-        });
+        self.children
+            .sort_by(|a, b| compare_process_nodes(a, b, sort_key, direction, use_subtree));
     }
 
     /// Returns `true` if this process or any descendant matches `needle_lower`.
@@ -433,6 +480,227 @@ impl ProcessNode {
     }
 }
 
+/// Resource metric displayed in the rolling stacked area chart on the Processes tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessChartMetric {
+    /// Live CPU utilization percentage per process.
+    Cpu,
+    /// Physical memory footprint / RSS in MiB per process.
+    Memory,
+    /// Active thread count per process.
+    Threads,
+    /// Open file descriptor count per process.
+    OpenFiles,
+    /// Live Disk Read + Write throughput in MB/s per process.
+    DiskIo,
+}
+
+impl ProcessChartMetric {
+    /// Maps a table [`ProcessSortKey`] to a corresponding chart resource metric when applicable.
+    pub fn from_sort_key(key: ProcessSortKey) -> Option<Self> {
+        match key {
+            ProcessSortKey::Cpu => Some(Self::Cpu),
+            ProcessSortKey::Memory => Some(Self::Memory),
+            ProcessSortKey::Threads => Some(Self::Threads),
+            ProcessSortKey::OpenFiles => Some(Self::OpenFiles),
+            ProcessSortKey::DiskIo => Some(Self::DiskIo),
+            _ => None,
+        }
+    }
+
+    /// Returns a human-readable title for the chart header.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU Usage by Process",
+            Self::Memory => "Memory Usage by Process",
+            Self::Threads => "Thread Count by Process",
+            Self::OpenFiles => "Open File Descriptors by Process",
+            Self::DiskIo => "Disk I/O Throughput by Process",
+        }
+    }
+
+    /// Formats a Y-axis / tooltip value for this metric.
+    pub fn format_value(self, val: f32) -> String {
+        match self {
+            Self::Cpu => {
+                if val >= 100.0 {
+                    format!("{val:.0}%")
+                } else {
+                    format!("{val:.1}%")
+                }
+            }
+            Self::Memory => {
+                if val >= 1024.0 {
+                    format!("{:.2} GB", val / 1024.0)
+                } else {
+                    format!("{val:.0} MB")
+                }
+            }
+            Self::Threads => format!("{val:.0}"),
+            Self::OpenFiles => format!("{val:.0}"),
+            Self::DiskIo => {
+                if val >= 1000.0 {
+                    format!("{:.2} GB/s", val / 1000.0)
+                } else if val >= 10.0 {
+                    format!("{val:.0} MB/s")
+                } else {
+                    format!("{val:.2} MB/s")
+                }
+            }
+        }
+    }
+}
+
+/// Compact per-process resource entry recorded inside a rolling history frame.
+#[derive(Clone, Debug)]
+pub struct ProcessHistoryEntry {
+    /// Process ID.
+    pub pid: i32,
+    /// Process display name.
+    pub name: String,
+    /// Live CPU percentage.
+    pub cpu_pct: f32,
+    /// Memory usage in MiB.
+    pub memory_mib: f32,
+    /// Thread count.
+    pub threads: f32,
+    /// Open file descriptors.
+    pub open_files: f32,
+    /// Live disk throughput (read + write) in MB/s.
+    pub disk_mbps: f32,
+}
+
+impl ProcessHistoryEntry {
+    /// Extracts the scalar value corresponding to `metric`.
+    pub fn value(&self, metric: ProcessChartMetric) -> f32 {
+        match metric {
+            ProcessChartMetric::Cpu => self.cpu_pct,
+            ProcessChartMetric::Memory => self.memory_mib,
+            ProcessChartMetric::Threads => self.threads,
+            ProcessChartMetric::OpenFiles => self.open_files,
+            ProcessChartMetric::DiskIo => self.disk_mbps,
+        }
+    }
+}
+
+/// One time-series sample storing per-process metrics for building stacked area charts.
+#[derive(Clone, Debug)]
+pub struct ProcessHistorySample {
+    /// All processes observed in this sample tick.
+    pub entries: Vec<ProcessHistoryEntry>,
+}
+
+/// Aggregated stacked series ready for rendering in a stacked area chart.
+#[derive(Clone, Debug)]
+pub struct StackedProcessSeries {
+    /// Representative PID (for click-to-select), or `None` for the `"Other"` aggregate band.
+    pub pid: Option<i32>,
+    /// Legend label (process name or `"Other (N)"`).
+    pub label: String,
+    /// Per-tick values aligned to the rolling history window.
+    pub values: Vec<f32>,
+    /// Most recent sample value.
+    pub latest: f32,
+}
+
+/// Builds Top-`max_named` individual process series plus an `"Other"` aggregate band
+/// from a rolling [`ProcessHistorySample`] ring buffer for the chosen `metric`.
+pub fn build_stacked_process_series(
+    history: &VecDeque<ProcessHistorySample>,
+    metric: ProcessChartMetric,
+    max_named: usize,
+) -> Vec<StackedProcessSeries> {
+    let n = history.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    // Score each PID by weighted combination of latest value and window total so active
+    // top consumers stay prominent and stable across ticks.
+    let mut scores: HashMap<i32, (String, f64, f64)> = HashMap::new();
+    for (tick_idx, sample) in history.iter().enumerate() {
+        let recency_weight = if tick_idx + 1 == n { 4.0 } else { 1.0 };
+        for e in &sample.entries {
+            let v = e.value(metric) as f64;
+            if v <= 0.0 {
+                continue;
+            }
+            let entry = scores
+                .entry(e.pid)
+                .or_insert_with(|| (e.name.clone(), 0.0, 0.0));
+            entry.0 = e.name.clone();
+            entry.1 += v * recency_weight;
+            if tick_idx + 1 == n {
+                entry.2 = v;
+            }
+        }
+    }
+
+    let mut ranked: Vec<(i32, String, f64, f64)> = scores
+        .into_iter()
+        .map(|(pid, (name, score, latest))| (pid, name, score, latest))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.2.total_cmp(&a.2)
+            .then_with(|| b.3.total_cmp(&a.3))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let top: Vec<(i32, String)> = ranked
+        .into_iter()
+        .take(max_named)
+        .map(|(pid, name, _, _)| (pid, name))
+        .collect();
+    let top_index: HashMap<i32, usize> = top
+        .iter()
+        .enumerate()
+        .map(|(idx, (pid, _))| (*pid, idx))
+        .collect();
+
+    let mut named_series: Vec<Vec<f32>> = vec![vec![0.0; n]; top.len()];
+    let mut other_values: Vec<f32> = vec![0.0; n];
+    let mut other_pids: HashSet<i32> = HashSet::new();
+
+    for (tick_idx, sample) in history.iter().enumerate() {
+        for e in &sample.entries {
+            let v = e.value(metric).max(0.0);
+            if v <= 0.0 {
+                continue;
+            }
+            if let Some(&slot) = top_index.get(&e.pid) {
+                named_series[slot][tick_idx] += v;
+            } else {
+                other_values[tick_idx] += v;
+                other_pids.insert(e.pid);
+            }
+        }
+    }
+
+    let mut result = Vec::with_capacity(top.len() + 1);
+    for ((pid, name), vals) in top.into_iter().zip(named_series.into_iter()) {
+        let latest = vals.last().copied().unwrap_or(0.0);
+        result.push(StackedProcessSeries {
+            pid: Some(pid),
+            label: format!("{name} ({pid})"),
+            values: vals,
+            latest,
+        });
+    }
+
+    let has_other = other_values.iter().any(|&v| v > 0.0);
+    if has_other {
+        let latest = other_values.last().copied().unwrap_or(0.0);
+        result.push(StackedProcessSeries {
+            pid: None,
+            label: format!("Other ({})", other_pids.len()),
+            values: other_values,
+            latest,
+        });
+    }
+
+    result
+}
+
 /// Point-in-time snapshot of the full macOS process tree and aggregate statistics.
 #[derive(Clone, Debug)]
 pub struct ProcessSnapshot {
@@ -450,6 +718,8 @@ pub struct ProcessSnapshot {
     pub user_processes: usize,
     /// Sum of measured process CPU percentages.
     pub total_cpu_pct: f32,
+    /// Rolling per-process resource history powering the stacked area chart.
+    pub history: VecDeque<ProcessHistorySample>,
 }
 
 impl ProcessSnapshot {
@@ -463,44 +733,77 @@ impl ProcessSnapshot {
         None
     }
 
-    /// Sorts all root nodes and every child level according to `sort_key`.
-    pub fn sort(&mut self, sort_key: ProcessSortKey, use_subtree: bool) {
+    /// Sorts all root nodes and every child level according to `sort_key` and `direction`.
+    pub fn sort(
+        &mut self,
+        sort_key: ProcessSortKey,
+        direction: SortDirection,
+        use_subtree: bool,
+    ) {
         for root in &mut self.roots {
-            root.sort_children(sort_key, use_subtree);
+            root.sort_children(sort_key, direction, use_subtree);
         }
-        // Keep PID 0 / PID 1 first for clarity when sorting by PID, otherwise sort roots too.
-        self.roots.sort_by(|a, b| match sort_key {
-            ProcessSortKey::Pid => a.info.pid.cmp(&b.info.pid),
-            ProcessSortKey::Name => a
-                .info
-                .name
-                .to_lowercase()
-                .cmp(&b.info.name.to_lowercase()),
-            ProcessSortKey::Cpu => {
-                let ca = if use_subtree { a.subtree_cpu_pct } else { a.info.cpu_pct };
-                let cb = if use_subtree { b.subtree_cpu_pct } else { b.info.cpu_pct };
-                cb.total_cmp(&ca).then_with(|| a.info.pid.cmp(&b.info.pid))
-            }
-            ProcessSortKey::Memory => {
-                let ma = if use_subtree {
-                    a.subtree_memory_bytes
-                } else {
-                    a.info.memory_bytes
-                };
-                let mb = if use_subtree {
-                    b.subtree_memory_bytes
-                } else {
-                    b.info.memory_bytes
-                };
-                mb.cmp(&ma).then_with(|| a.info.pid.cmp(&b.info.pid))
-            }
-            ProcessSortKey::Threads => b
-                .info
-                .threads
-                .cmp(&a.info.threads)
-                .then_with(|| a.info.pid.cmp(&b.info.pid)),
-        });
+        self.roots
+            .sort_by(|a, b| compare_process_nodes(a, b, sort_key, direction, use_subtree));
     }
+}
+
+fn compare_process_nodes(
+    a: &ProcessNode,
+    b: &ProcessNode,
+    sort_key: ProcessSortKey,
+    direction: SortDirection,
+    use_subtree: bool,
+) -> std::cmp::Ordering {
+    let asc = match sort_key {
+        ProcessSortKey::Name => a
+            .info
+            .name
+            .to_lowercase()
+            .cmp(&b.info.name.to_lowercase()),
+        ProcessSortKey::Pid => a.info.pid.cmp(&b.info.pid),
+        ProcessSortKey::Ppid => a.info.ppid.cmp(&b.info.ppid),
+        ProcessSortKey::Cpu => {
+            let ca = if use_subtree { a.subtree_cpu_pct } else { a.info.cpu_pct };
+            let cb = if use_subtree { b.subtree_cpu_pct } else { b.info.cpu_pct };
+            ca.total_cmp(&cb)
+        }
+        ProcessSortKey::Memory => {
+            let ma = if use_subtree {
+                a.subtree_memory_bytes
+            } else {
+                a.info.memory_bytes
+            };
+            let mb = if use_subtree {
+                b.subtree_memory_bytes
+            } else {
+                b.info.memory_bytes
+            };
+            ma.cmp(&mb)
+        }
+        ProcessSortKey::Threads => a.info.threads.cmp(&b.info.threads),
+        ProcessSortKey::OpenFiles => a.info.open_files.cmp(&b.info.open_files),
+        ProcessSortKey::State => a.info.state.label().cmp(b.info.state.label()),
+        ProcessSortKey::User => a
+            .info
+            .user
+            .to_lowercase()
+            .cmp(&b.info.user.to_lowercase()),
+        ProcessSortKey::DiskIo => {
+            let a_live = a.info.disk_read_bps + a.info.disk_write_bps;
+            let b_live = b.info.disk_read_bps + b.info.disk_write_bps;
+            let a_tot = a.info.disk_read_bytes.saturating_add(a.info.disk_write_bytes);
+            let b_tot = b.info.disk_read_bytes.saturating_add(b.info.disk_write_bytes);
+            a_live.total_cmp(&b_live).then_with(|| a_tot.cmp(&b_tot))
+        }
+        ProcessSortKey::Age => a.info.age_secs().cmp(&b.info.age_secs()),
+    };
+
+    let directed = match direction {
+        SortDirection::Ascending => asc,
+        SortDirection::Descending => asc.reverse(),
+    };
+    directed.then_with(|| a.info.pid.cmp(&b.info.pid))
 }
 
 #[derive(Clone, Copy)]
@@ -518,11 +821,18 @@ pub struct ProcessCollector {
     prev_counters: HashMap<i32, PrevProcCounters>,
     prev_time: Instant,
     ps_available: bool,
+    history: VecDeque<ProcessHistorySample>,
+    max_history: usize,
 }
 
 impl ProcessCollector {
     /// Creates a new [`ProcessCollector`] calibrated to the host's Mach timebase.
     pub fn new() -> Self {
+        Self::with_history(super::DEFAULT_HISTORY_LEN)
+    }
+
+    /// Creates a new [`ProcessCollector`] retaining up to `max_history` rolling samples.
+    pub fn with_history(max_history: usize) -> Self {
         let (numer, denom) = query_timebase();
         Self {
             timebase_numer: numer,
@@ -531,6 +841,8 @@ impl ProcessCollector {
             prev_counters: HashMap::new(),
             prev_time: Instant::now(),
             ps_available: true,
+            history: VecDeque::with_capacity(max_history),
+            max_history,
         }
     }
 
@@ -712,6 +1024,34 @@ impl ProcessCollector {
         self.prev_counters = next_counters;
         self.prev_time = now;
 
+        let mut history_entries = Vec::with_capacity(by_pid.len());
+        for info in by_pid.values() {
+            let disk_mbps = ((info.disk_read_bps + info.disk_write_bps) / 1_000_000.0) as f32;
+            let mem_mib = (info.memory_bytes as f64 / (1024.0 * 1024.0)) as f32;
+            if info.cpu_pct > 0.0
+                || mem_mib > 0.0
+                || info.threads > 0
+                || info.open_files > 0
+                || disk_mbps > 0.0
+            {
+                history_entries.push(ProcessHistoryEntry {
+                    pid: info.pid,
+                    name: info.name.clone(),
+                    cpu_pct: info.cpu_pct,
+                    memory_mib: mem_mib,
+                    threads: info.threads as f32,
+                    open_files: info.open_files as f32,
+                    disk_mbps,
+                });
+            }
+        }
+        if self.history.len() >= self.max_history {
+            self.history.pop_front();
+        }
+        self.history.push_back(ProcessHistorySample {
+            entries: history_entries,
+        });
+
         let total_processes = by_pid.len();
         let roots = build_process_forest(by_pid);
 
@@ -723,6 +1063,7 @@ impl ProcessCollector {
             root_processes,
             user_processes,
             total_cpu_pct,
+            history: self.history.clone(),
         }
     }
 
@@ -1148,5 +1489,65 @@ mod tests {
     fn cpu_time_formatting() {
         assert_eq!(format_cpu_time(12_500_000_000), "00:12.5");
         assert_eq!(format_cpu_time(3_661_000_000_000), "1h 01m 01s");
+    }
+
+    #[test]
+    fn process_sort_supports_ascending_and_descending() {
+        let mut collector = ProcessCollector::new();
+        let mut snap = collector.sample();
+        snap.sort(ProcessSortKey::Pid, SortDirection::Ascending, false);
+        let first_asc = snap.roots.first().map(|r| r.info.pid);
+        let last_asc = snap.roots.last().map(|r| r.info.pid);
+
+        snap.sort(ProcessSortKey::Pid, SortDirection::Descending, false);
+        let first_desc = snap.roots.first().map(|r| r.info.pid);
+        let last_desc = snap.roots.last().map(|r| r.info.pid);
+
+        assert_eq!(first_asc, last_desc);
+        assert_eq!(last_asc, first_desc);
+        assert_eq!(SortDirection::Ascending.toggle(), SortDirection::Descending);
+    }
+
+    #[test]
+    fn builds_stacked_process_series_with_other_rollup() {
+        let mut hist = VecDeque::new();
+        hist.push_back(ProcessHistorySample {
+            entries: vec![
+                ProcessHistoryEntry {
+                    pid: 10,
+                    name: "Alpha".into(),
+                    cpu_pct: 40.0,
+                    memory_mib: 500.0,
+                    threads: 10.0,
+                    open_files: 20.0,
+                    disk_mbps: 5.0,
+                },
+                ProcessHistoryEntry {
+                    pid: 20,
+                    name: "Beta".into(),
+                    cpu_pct: 25.0,
+                    memory_mib: 300.0,
+                    threads: 8.0,
+                    open_files: 15.0,
+                    disk_mbps: 2.0,
+                },
+                ProcessHistoryEntry {
+                    pid: 30,
+                    name: "Gamma".into(),
+                    cpu_pct: 10.0,
+                    memory_mib: 100.0,
+                    threads: 4.0,
+                    open_files: 5.0,
+                    disk_mbps: 1.0,
+                },
+            ],
+        });
+
+        let stacked = build_stacked_process_series(&hist, ProcessChartMetric::Cpu, 2);
+        assert_eq!(stacked.len(), 3);
+        assert_eq!(stacked[0].pid, Some(10));
+        assert_eq!(stacked[1].pid, Some(20));
+        assert_eq!(stacked[2].pid, None); // Other (1)
+        assert!((stacked[2].values[0] - 10.0).abs() < 0.01);
     }
 }
