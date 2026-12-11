@@ -1,0 +1,883 @@
+pub mod network_view;
+pub mod sysinfo_view;
+pub mod theme;
+pub mod widgets;
+
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use egui::{CornerRadius, Stroke, Ui, Vec2};
+
+use crate::metrics::memory::MemoryPressure;
+use crate::metrics::sysinfo::SystemInfoSnapshot;
+use crate::metrics::{
+    DEFAULT_HISTORY_LEN, SystemSnapshot, TelemetryEngine, format_disk_bytes, format_ram_bytes,
+    format_throughput,
+};
+use network_view::{NetworkViewState, render_network_tab};
+use sysinfo_view::{SysInfoViewState, render_sysinfo_tab};
+use theme::{
+    ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ORANGE, ACCENT_RED,
+    ACCENT_VIOLET, CARD_BORDER, HEADER_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
+    apply_theme, card_frame, usage_color, with_alpha,
+};
+use widgets::{
+    GraphSeries, draw_core_tile, draw_mini_sparkline, draw_pill, draw_storage_bar,
+    draw_time_series_graph,
+};
+
+/// Top-level tab strip sections for OpenMacAnalysis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToolSection {
+    SystemUsage,
+    SystemInfo,
+    Network,
+}
+
+impl ToolSection {
+    fn label(self) -> &'static str {
+        match self {
+            ToolSection::SystemUsage => "System Usage",
+            ToolSection::SystemInfo => "System Information",
+            ToolSection::Network => "Network",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefreshRate {
+    Fast,   // 500ms
+    Normal, // 1000ms
+    Slow,   // 2000ms
+}
+
+impl RefreshRate {
+    fn duration(self) -> Duration {
+        match self {
+            RefreshRate::Fast => Duration::from_millis(500),
+            RefreshRate::Normal => Duration::from_secs(1),
+            RefreshRate::Slow => Duration::from_secs(2),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            RefreshRate::Fast => "0.5s",
+            RefreshRate::Normal => "1s",
+            RefreshRate::Slow => "2s",
+        }
+    }
+}
+
+pub struct OpenMacApp {
+    engine: TelemetryEngine,
+    snapshot: SystemSnapshot,
+    last_sample: Instant,
+    refresh_rate: RefreshRate,
+    paused: bool,
+    active_section: ToolSection,
+    sysinfo: Option<SystemInfoSnapshot>,
+    sysinfo_rx: Option<Receiver<SystemInfoSnapshot>>,
+    sysinfo_state: SysInfoViewState,
+    network_state: NetworkViewState,
+    theme_initialized: bool,
+}
+
+impl OpenMacApp {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let mut engine = TelemetryEngine::new(DEFAULT_HISTORY_LEN);
+        // Take an initial snapshot immediately (CPU delta starts fresh on the next tick).
+        let snapshot = engine.sample();
+        Self {
+            engine,
+            snapshot,
+            last_sample: Instant::now() - Duration::from_millis(650),
+            refresh_rate: RefreshRate::Normal,
+            paused: false,
+            active_section: ToolSection::SystemUsage,
+            sysinfo: None,
+            sysinfo_rx: None,
+            sysinfo_state: SysInfoViewState::default(),
+            network_state: NetworkViewState::default(),
+            theme_initialized: false,
+        }
+    }
+
+    fn trigger_sysinfo_scan(&mut self, ctx: &egui::Context) {
+        if self.sysinfo_rx.is_some() {
+            return;
+        }
+        let live_clone = self.snapshot.clone();
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let info = SystemInfoSnapshot::collect(&live_clone);
+            let _ = tx.send(info);
+            repaint_ctx.request_repaint();
+        });
+        self.sysinfo_rx = Some(rx);
+    }
+
+    fn poll_sysinfo(&mut self) {
+        if let Some(rx) = &self.sysinfo_rx {
+            match rx.try_recv() {
+                Ok(info) => {
+                    self.sysinfo = Some(info);
+                    self.sysinfo_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.sysinfo_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn maybe_refresh(&mut self, ctx: &egui::Context) {
+        if self.paused {
+            return;
+        }
+        let interval = self.refresh_rate.duration();
+        let elapsed = self.last_sample.elapsed();
+        if elapsed >= interval {
+            self.snapshot = self.engine.sample();
+            self.last_sample = Instant::now();
+            ctx.request_repaint_after(interval);
+        } else {
+            ctx.request_repaint_after(interval - elapsed);
+        }
+    }
+
+    fn render_header(&mut self, ui: &mut Ui) {
+        egui::Frame::NONE
+            .fill(HEADER_BG)
+            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+            .inner_margin(egui::Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Brand & Apple Silicon badge
+                    ui.label(
+                        egui::RichText::new("OpenMacAnalysis")
+                            .size(16.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+
+                    let chip_summary = format!(
+                        "{}  ·  {} CPU  ·  {} GPU  ·  {}",
+                        self.snapshot.cpu.brand,
+                        self.snapshot.cpu.total_cores,
+                        self.snapshot.gpu.core_count,
+                        format_ram_bytes(self.snapshot.memory.total_bytes),
+                    );
+                    egui::Frame::NONE
+                        .fill(WELL_BG)
+                        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(9, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(chip_summary)
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+
+                    // Right-aligned live controls
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let status_color = if self.paused { ACCENT_AMBER } else { ACCENT_EMERALD };
+                        let status_label = if self.paused { "Paused" } else { "Live" };
+                        if ui
+                            .button(
+                                egui::RichText::new(format!("● {status_label}"))
+                                    .size(11.5)
+                                    .color(status_color),
+                            )
+                            .clicked()
+                        {
+                            self.paused = !self.paused;
+                            if !self.paused {
+                                self.last_sample = Instant::now() - self.refresh_rate.duration();
+                            }
+                        }
+
+                        ui.add_space(6.0);
+
+                        for rate in [RefreshRate::Slow, RefreshRate::Normal, RefreshRate::Fast] {
+                            let selected = self.refresh_rate == rate;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(rate.label())
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(if selected { TEXT_PRIMARY } else { TEXT_MUTED }),
+                            )
+                            .fill(if selected {
+                                with_alpha(ACCENT_BLUE, 55)
+                            } else {
+                                WELL_BG
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected { ACCENT_BLUE } else { CARD_BORDER },
+                            ));
+                            if ui.add(btn).clicked() {
+                                self.refresh_rate = rate;
+                            }
+                        }
+
+                        ui.label(
+                            egui::RichText::new("Refresh")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn render_tab_strip(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        egui::Frame::NONE
+            .fill(theme::BG_BASE)
+            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+            .inner_margin(egui::Margin::symmetric(16, 7))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for tab in [
+                        ToolSection::SystemUsage,
+                        ToolSection::SystemInfo,
+                        ToolSection::Network,
+                    ] {
+                        let active = self.active_section == tab;
+                        let fill = if active {
+                            with_alpha(ACCENT_BLUE, 52)
+                        } else {
+                            WELL_BG
+                        };
+                        let stroke = Stroke::new(
+                            if active { 1.2_f32 } else { 1.0_f32 },
+                            if active { ACCENT_BLUE } else { CARD_BORDER },
+                        );
+                        let text_color = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(tab.label())
+                                .size(12.5)
+                                .strong()
+                                .color(text_color),
+                        )
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(Vec2::new(136.0, 28.0));
+
+                        if ui.add(btn).clicked() {
+                            self.active_section = tab;
+                            if tab == ToolSection::SystemInfo && self.sysinfo.is_none() {
+                                self.trigger_sysinfo_scan(ctx);
+                            }
+                        }
+                    }
+                });
+            });
+    }
+
+    fn render_cpu_card(&self, ui: &mut Ui) {
+        let cpu = &self.snapshot.cpu;
+        card_frame().show(ui, |ui| {
+            // Card header
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("CPU Cores")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{:.1}%", cpu.overall_pct))
+                        .size(16.0)
+                        .monospace()
+                        .strong()
+                        .color(usage_color(cpu.overall_pct)),
+                );
+                ui.add_space(6.0);
+                draw_pill(
+                    ui,
+                    ACCENT_CYAN,
+                    "User",
+                    &format!("{:.1}%", cpu.overall_user_pct),
+                );
+                draw_pill(
+                    ui,
+                    ACCENT_ORANGE,
+                    "System",
+                    &format!("{:.1}%", cpu.overall_system_pct),
+                );
+                draw_pill(
+                    ui,
+                    ACCENT_VIOLET,
+                    "Load",
+                    &format!(
+                        "{:.2}  {:.2}  {:.2}",
+                        cpu.load_avg[0], cpu.load_avg[1], cpu.load_avg[2]
+                    ),
+                );
+                let hist: Vec<f32> = cpu.history_pct.iter().copied().collect();
+                draw_mini_sparkline(
+                    ui,
+                    Vec2::new(88.0, 22.0),
+                    &hist,
+                    usage_color(cpu.overall_pct),
+                );
+            });
+
+            ui.add_space(10.0);
+
+            // Render core clusters (e.g. Super / Performance / Efficiency) with graphical tiles
+            let tile_size = Vec2::new(66.0, 58.0);
+            for (cluster_idx, cluster) in cpu.clusters.iter().enumerate() {
+                if cluster_idx > 0 {
+                    ui.add_space(8.0);
+                }
+
+                let cluster_avg: f32 = if cluster.core_indices.is_empty() {
+                    0.0
+                } else {
+                    let sum: f32 = cluster
+                        .core_indices
+                        .iter()
+                        .filter_map(|&idx| cpu.cores.get(idx))
+                        .map(|c| c.total_pct)
+                        .sum();
+                    sum / cluster.core_indices.len() as f32
+                };
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} Cores ({})",
+                            cluster.name, cluster.core_count
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("avg {:.1}%", cluster_avg))
+                            .size(11.0)
+                            .monospace()
+                            .color(usage_color(cluster_avg)),
+                    );
+                });
+
+                ui.add_space(4.0);
+
+                let short_badge: String = cluster
+                    .name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_ascii_uppercase().to_string())
+                    .unwrap_or_default();
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for &core_idx in &cluster.core_indices {
+                        if let Some(core) = cpu.cores.get(core_idx) {
+                            draw_core_tile(
+                                ui,
+                                tile_size,
+                                &format!("C{}", core.core_id),
+                                core.total_pct,
+                                Some(&short_badge),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Core {} ({})",
+                                            core.core_id, core.cluster_name
+                                        ))
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    ui.separator();
+                                    ui.monospace(format!("Total:  {:5.1}%", core.total_pct));
+                                    ui.monospace(format!("User:   {:5.1}%", core.user_pct));
+                                    ui.monospace(format!("System: {:5.1}%", core.system_pct));
+                                    ui.monospace(format!("Idle:   {:5.1}%", core.idle_pct));
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn render_gpu_card(&self, ui: &mut Ui) {
+        let gpu = &self.snapshot.gpu;
+        card_frame().show(ui, |ui| {
+            // Card header
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Graphics Cores")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{:.0}%", gpu.device_pct))
+                        .size(16.0)
+                        .monospace()
+                        .strong()
+                        .color(usage_color(gpu.device_pct)),
+                );
+                ui.add_space(6.0);
+                draw_pill(
+                    ui,
+                    usage_color(gpu.renderer_pct),
+                    "Renderer",
+                    &format!("{:.0}%", gpu.renderer_pct),
+                );
+                draw_pill(
+                    ui,
+                    usage_color(gpu.tiler_pct),
+                    "Tiler",
+                    &format!("{:.0}%", gpu.tiler_pct),
+                );
+                if gpu.in_use_mem_bytes > 0 || gpu.alloc_mem_bytes > 0 {
+                    draw_pill(
+                        ui,
+                        ACCENT_BLUE,
+                        "GPU Mem",
+                        &format!(
+                            "{} / {}",
+                            format_ram_bytes(gpu.in_use_mem_bytes),
+                            format_ram_bytes(gpu.alloc_mem_bytes)
+                        ),
+                    );
+                }
+                let gpu_hist: Vec<f32> = gpu.history_device_pct.iter().copied().collect();
+                draw_mini_sparkline(
+                    ui,
+                    Vec2::new(88.0, 22.0),
+                    &gpu_hist,
+                    usage_color(gpu.device_pct),
+                );
+            });
+
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} · {}-Core Metal GPU", gpu.model, gpu.core_count))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                );
+                if !gpu.telemetry_available {
+                    ui.label(
+                        egui::RichText::new("· IOKit GPU stats restricted in current environment")
+                            .size(11.0)
+                            .color(ACCENT_AMBER),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("· Unified shader core load")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Graphical GPU core tiles matching the CPU core style
+            let tile_size = Vec2::new(66.0, 58.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for idx in 0..gpu.core_count {
+                    draw_core_tile(
+                        ui,
+                        tile_size,
+                        &format!("G{idx}"),
+                        gpu.device_pct,
+                        Some("GPU"),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{} · GPU Core {idx}", gpu.model))
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.separator();
+                            ui.monospace(format!("Device:   {:5.1}%", gpu.device_pct));
+                            ui.monospace(format!("Renderer: {:5.1}%", gpu.renderer_pct));
+                            ui.monospace(format!("Tiler:    {:5.1}%", gpu.tiler_pct));
+                            if gpu.in_use_mem_bytes > 0 {
+                                ui.monospace(format!(
+                                    "In-Use:   {}",
+                                    format_ram_bytes(gpu.in_use_mem_bytes)
+                                ));
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Apple Silicon dispatches Metal workloads uniformly across GPU cores.",
+                                )
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                            );
+                        },
+                    );
+                }
+            });
+        });
+    }
+
+    fn render_memory_card(&self, ui: &mut Ui) {
+        let mem = &self.snapshot.memory;
+        let pressure_color = match mem.pressure {
+            MemoryPressure::Normal => ACCENT_EMERALD,
+            MemoryPressure::Warning => ACCENT_AMBER,
+            MemoryPressure::Critical => ACCENT_RED,
+        };
+
+        card_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Memory Usage")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} / {} ({:.1}%)",
+                        format_ram_bytes(mem.used_bytes),
+                        format_ram_bytes(mem.total_bytes),
+                        mem.used_pct
+                    ))
+                    .size(14.5)
+                    .monospace()
+                    .strong()
+                    .color(usage_color(mem.used_pct)),
+                );
+                ui.add_space(6.0);
+                draw_pill(ui, pressure_color, "Pressure", mem.pressure.label());
+                draw_pill(ui, ACCENT_BLUE, "App", &format_ram_bytes(mem.app_bytes));
+                draw_pill(ui, ACCENT_ORANGE, "Wired", &format_ram_bytes(mem.wired_bytes));
+                draw_pill(
+                    ui,
+                    ACCENT_VIOLET,
+                    "Compressed",
+                    &format_ram_bytes(mem.compressed_bytes),
+                );
+                draw_pill(
+                    ui,
+                    ACCENT_EMERALD,
+                    "Cached",
+                    &format_ram_bytes(mem.cached_bytes),
+                );
+                draw_pill(
+                    ui,
+                    TEXT_MUTED,
+                    "Free",
+                    &format_ram_bytes(mem.available_bytes),
+                );
+                if mem.swap_total_bytes > 0 {
+                    draw_pill(
+                        ui,
+                        ACCENT_AMBER,
+                        "Swap",
+                        &format!(
+                            "{} / {}",
+                            format_ram_bytes(mem.swap_used_bytes),
+                            format_ram_bytes(mem.swap_total_bytes)
+                        ),
+                    );
+                }
+            });
+
+            ui.add_space(10.0);
+
+            let used_hist: Vec<f32> = mem.history.iter().map(|p| p.used_pct).collect();
+            let wired_hist: Vec<f32> = mem.history.iter().map(|p| p.wired_pct).collect();
+            let comp_hist: Vec<f32> = mem.history.iter().map(|p| p.compressed_pct).collect();
+            let cached_hist: Vec<f32> = mem.history.iter().map(|p| p.cached_pct).collect();
+
+            let series = [
+                GraphSeries {
+                    name: "Total Used",
+                    values: &used_hist,
+                    color: ACCENT_BLUE,
+                    fill_alpha: 72,
+                    stroke_width: 2.2,
+                },
+                GraphSeries {
+                    name: "Wired",
+                    values: &wired_hist,
+                    color: ACCENT_ORANGE,
+                    fill_alpha: 48,
+                    stroke_width: 1.6,
+                },
+                GraphSeries {
+                    name: "Compressed",
+                    values: &comp_hist,
+                    color: ACCENT_VIOLET,
+                    fill_alpha: 42,
+                    stroke_width: 1.6,
+                },
+                GraphSeries {
+                    name: "Cached Files",
+                    values: &cached_hist,
+                    color: ACCENT_EMERALD,
+                    fill_alpha: 24,
+                    stroke_width: 1.3,
+                },
+            ];
+
+            draw_time_series_graph(
+                ui,
+                165.0,
+                100.0,
+                |v| format!("{:.0}%", v),
+                &series,
+            );
+        });
+    }
+
+    fn render_disk_card(&self, ui: &mut Ui) {
+        let disk = &self.snapshot.disk;
+
+        card_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Disk Usage & I/O")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                draw_pill(
+                    ui,
+                    ACCENT_CYAN,
+                    "Read",
+                    &format_throughput(disk.read_bytes_per_sec),
+                );
+                draw_pill(
+                    ui,
+                    ACCENT_AMBER,
+                    "Write",
+                    &format_throughput(disk.write_bytes_per_sec),
+                );
+                draw_pill(
+                    ui,
+                    TEXT_MUTED,
+                    "Peak R/W",
+                    &format!(
+                        "{} / {}",
+                        format_throughput(disk.peak_read_bytes_per_sec),
+                        format_throughput(disk.peak_write_bytes_per_sec)
+                    ),
+                );
+            });
+
+            ui.add_space(10.0);
+
+            // Responsive 2-column layout: Volume capacity bars on left, Live I/O graph on right
+            let wide = ui.available_width() >= 860.0;
+            if wide {
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        self.render_disk_volumes(ui);
+                    });
+                    cols[1].vertical(|ui| {
+                        self.render_disk_io_graph(ui);
+                    });
+                });
+            } else {
+                self.render_disk_volumes(ui);
+                ui.add_space(12.0);
+                self.render_disk_io_graph(ui);
+            }
+        });
+    }
+
+    fn render_disk_volumes(&self, ui: &mut Ui) {
+        let disk = &self.snapshot.disk;
+        ui.label(
+            egui::RichText::new("Storage Capacity")
+                .size(12.0)
+                .strong()
+                .color(TEXT_SECONDARY),
+        );
+        ui.add_space(6.0);
+
+        if disk.volumes.is_empty() {
+            ui.label(
+                egui::RichText::new("No mounted volumes detected")
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+            );
+            return;
+        }
+
+        for (i, vol) in disk.volumes.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(8.0);
+            }
+            draw_storage_bar(
+                ui,
+                &vol.name,
+                &vol.mount_point,
+                &vol.fs_type,
+                vol.used_pct,
+                &format_disk_bytes(vol.used_bytes),
+                &format_disk_bytes(vol.available_bytes),
+                &format_disk_bytes(vol.total_bytes),
+            );
+        }
+    }
+
+    fn render_disk_io_graph(&self, ui: &mut Ui) {
+        let disk = &self.snapshot.disk;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Live Disk Throughput")
+                    .size(12.0)
+                    .strong()
+                    .color(TEXT_SECONDARY),
+            );
+            if !disk.io_telemetry_available {
+                ui.label(
+                    egui::RichText::new("· IOKit storage counters restricted")
+                        .size(10.5)
+                        .color(ACCENT_AMBER),
+                );
+            }
+        });
+        ui.add_space(6.0);
+
+        let read_mb: Vec<f32> = disk
+            .io_history
+            .iter()
+            .map(|p| (p.read_bytes_per_sec / 1_000_000.0) as f32)
+            .collect();
+        let write_mb: Vec<f32> = disk
+            .io_history
+            .iter()
+            .map(|p| (p.write_bytes_per_sec / 1_000_000.0) as f32)
+            .collect();
+
+        // Auto-scale Y-axis smoothly with a clean minimum floor of 10 MB/s
+        let max_val = read_mb
+            .iter()
+            .chain(write_mb.iter())
+            .copied()
+            .fold(0.0f32, f32::max);
+        let max_y = (max_val * 1.25).max(10.0);
+
+        let series = [
+            GraphSeries {
+                name: "Read",
+                values: &read_mb,
+                color: ACCENT_CYAN,
+                fill_alpha: 68,
+                stroke_width: 2.0,
+            },
+            GraphSeries {
+                name: "Write",
+                values: &write_mb,
+                color: ACCENT_AMBER,
+                fill_alpha: 58,
+                stroke_width: 2.0,
+            },
+        ];
+
+        draw_time_series_graph(
+            ui,
+            150.0,
+            max_y,
+            |v| {
+                if v >= 1000.0 {
+                    format!("{:.1} GB/s", v / 1000.0)
+                } else if v >= 10.0 {
+                    format!("{:.0} MB/s", v)
+                } else {
+                    format!("{:.1} MB/s", v)
+                }
+            },
+            &series,
+        );
+    }
+}
+
+impl eframe::App for OpenMacApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.theme_initialized {
+            apply_theme(ctx);
+            self.theme_initialized = true;
+        }
+
+        self.maybe_refresh(ctx);
+        self.poll_sysinfo();
+
+        egui::TopBottomPanel::top("header_panel")
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                self.render_header(ui);
+                self.render_tab_strip(ui, ctx);
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_BASE)
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        match self.active_section {
+                            ToolSection::SystemUsage => {
+                                ui.spacing_mut().item_spacing.y = 12.0;
+
+                                // 1. CPU Cores graphical display
+                                self.render_cpu_card(ui);
+
+                                // 2. Graphics (GPU) Cores graphical display
+                                self.render_gpu_card(ui);
+
+                                // 3. Memory Usage graph
+                                self.render_memory_card(ui);
+
+                                // 4. Disk Usage & I/O graph (underneath)
+                                self.render_disk_card(ui);
+                            }
+                            ToolSection::SystemInfo => {
+                                let loading = self.sysinfo_rx.is_some();
+                                if self.sysinfo.is_none() && !loading {
+                                    self.trigger_sysinfo_scan(ctx);
+                                }
+                                let refresh = render_sysinfo_tab(
+                                    ui,
+                                    self.sysinfo.as_ref(),
+                                    loading,
+                                    &mut self.sysinfo_state,
+                                );
+                                if refresh {
+                                    self.sysinfo_state.reset_for_refresh();
+                                    self.trigger_sysinfo_scan(ctx);
+                                }
+                            }
+                            ToolSection::Network => {
+                                render_network_tab(
+                                    ui,
+                                    &self.snapshot.network,
+                                    &mut self.network_state,
+                                );
+                            }
+                        }
+                    });
+            });
+    }
+}
