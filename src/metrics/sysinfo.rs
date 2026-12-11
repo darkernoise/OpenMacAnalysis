@@ -1,3 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Native macOS system information, full IOKit device tree, and USB device tree collector.
+//!
+//! Collects hardware and operating system metadata via `sysctl` and
+//! `IOPlatformExpertDevice`, walks the complete macOS `IOService` and
+//! `IODeviceTree` registry planes, and builds a dedicated USB hierarchy from
+//! `IOUSB` enriched with Apple Silicon `AppleUSBHostController` root ports.
+
 use std::collections::HashSet;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,27 +44,45 @@ struct Timeval {
     _pad: i32,
 }
 
+/// Structured hardware and operating system identification details for this Mac.
 #[derive(Clone, Debug)]
 pub struct SystemDetails {
+    /// Marketing model name when available (e.g. `"MacBook Pro"`).
     pub model_name: Option<String>,
+    /// Hardware model identifier from `hw.model` (e.g. `"Mac17,8"`).
     pub model_identifier: String,
+    /// Board/platform target identifier from `hw.targettype` (e.g. `"J716s"`).
     pub board_target: Option<String>,
+    /// Apple Silicon SoC brand string (e.g. `"Apple M5 Pro"`).
     pub chip: String,
+    /// Machine architecture string (e.g. `"arm64"`).
     pub architecture: String,
+    /// Formatted CPU core and cluster breakdown.
     pub cpu_summary: String,
+    /// Formatted Metal GPU model and core count.
     pub gpu_summary: String,
+    /// Formatted total unified memory string.
     pub memory_total: String,
+    /// macOS marketing version string (e.g. `"macOS 27.2.1"`).
     pub os_version: String,
+    /// macOS build identifier from `kern.osversion` (e.g. `"26B131"`).
     pub os_build: String,
+    /// Darwin kernel release string (e.g. `"Darwin 27.2.0"`).
     pub kernel_release: String,
+    /// Local network hostname from `kern.hostname`.
     pub hostname: String,
+    /// Unix epoch timestamp of system boot from `kern.boottime`.
     pub boot_time_epoch_secs: Option<u64>,
+    /// Virtual memory page size in bytes (`hw.pagesize`).
     pub page_size_bytes: u64,
+    /// System hardware serial number when readable.
     pub serial_number: Option<String>,
+    /// Platform hardware UUID when readable.
     pub hardware_uuid: Option<String>,
 }
 
 impl SystemDetails {
+    /// Computes live system uptime in seconds relative to `boot_time_epoch_secs`.
     pub fn uptime_secs(&self) -> Option<u64> {
         let boot = self.boot_time_epoch_secs?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
@@ -49,22 +90,32 @@ impl SystemDetails {
     }
 }
 
+/// Recursive node representing a single entry in an IOKit registry plane tree.
 #[derive(Clone, Debug)]
 pub struct DeviceNode {
+    /// Unique IOKit registry entry ID (`IORegistryEntryGetRegistryEntryID`).
     pub id: u64,
+    /// Registry entry name (or enriched USB product name).
     pub name: String,
+    /// IOKit class name (e.g. `"IOPlatformExpertDevice"`, `"AppleT8142USBXHCI"`).
     pub io_class: String,
+    /// Optional concise summary (e.g. USB vendor, `VID:PID`, link speed, or model).
     pub subtitle: Option<String>,
+    /// Sorted scalar/string IOKit properties extracted for the inspector pane.
     pub properties: Vec<(String, String)>,
+    /// Direct child nodes in the registry tree.
     pub children: Vec<DeviceNode>,
+    /// Cached total number of descendant nodes beneath this node.
     pub total_descendants: usize,
 }
 
 impl DeviceNode {
+    /// Returns total node count in this subtree, including `self`.
     pub fn count_nodes(&self) -> usize {
         1 + self.total_descendants
     }
 
+    /// Recursively recomputes [`DeviceNode::total_descendants`] across the subtree.
     pub fn recompute_descendants(&mut self) -> usize {
         let mut total = 0usize;
         for child in &mut self.children {
@@ -74,7 +125,7 @@ impl DeviceNode {
         total
     }
 
-    /// Returns true if this node or any descendant matches `needle_lower`.
+    /// Returns `true` if this node or any descendant matches `needle_lower`.
     pub fn matches_filter(&self, needle_lower: &str) -> bool {
         if needle_lower.is_empty() {
             return true;
@@ -85,6 +136,7 @@ impl DeviceNode {
         self.children.iter().any(|c| c.matches_filter(needle_lower))
     }
 
+    /// Returns `true` if this node's name, class, subtitle, or properties match `needle_lower`.
     pub fn self_matches_filter(&self, needle_lower: &str) -> bool {
         if needle_lower.is_empty() {
             return true;
@@ -104,6 +156,7 @@ impl DeviceNode {
         })
     }
 
+    /// Searches this subtree for a node matching `id`.
     pub fn find_by_id(&self, id: u64) -> Option<&DeviceNode> {
         if self.id == id {
             return Some(self);
@@ -117,15 +170,21 @@ impl DeviceNode {
     }
 }
 
+/// Complete on-demand snapshot for the System Information tab.
 #[derive(Clone, Debug)]
 pub struct SystemInfoSnapshot {
+    /// Hardware and OS identification details.
     pub details: SystemDetails,
+    /// Full live system device & driver hierarchy (`IOService` plane).
     pub system_devices: DeviceNode,
+    /// Apple Silicon hardware device tree (`IODeviceTree` plane).
     pub hardware_device_tree: DeviceNode,
+    /// Dedicated USB controller, port, hub, and device hierarchy (`IOUSB` + `IOService`).
     pub usb_devices: DeviceNode,
 }
 
 impl SystemInfoSnapshot {
+    /// Scans macOS `sysctl` and IOKit planes to construct a fresh [`SystemInfoSnapshot`].
     pub fn collect(live: &SystemSnapshot) -> Self {
         let details = collect_system_details(live);
         let system_devices = collect_iokit_tree("IOService");
@@ -473,6 +532,7 @@ fn find_prop<'a>(props: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// Translates an IOKit USB speed enum integer into a human-readable link speed label.
 pub fn format_usb_speed(code: i64) -> &'static str {
     match code {
         0 => "Low Speed (1.5 Mbps)",
@@ -485,6 +545,7 @@ pub fn format_usb_speed(code: i64) -> &'static str {
     }
 }
 
+/// Formats a duration in seconds as a compact human-readable uptime string (e.g. `"2d 04h 12m"`).
 pub fn format_uptime(secs: u64) -> String {
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3_600;

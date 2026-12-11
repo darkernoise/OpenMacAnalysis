@@ -1,3 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! System Information tab UI rendering hardware details, the full System Devices
+//! tree, and the USB Devices tree.
+//!
+//! Provides interactive filtering, expand/collapse controls, `IOService` vs
+//! `IODeviceTree` plane switching, and a side-by-side IOKit property inspector
+//! for any selected device or USB node.
+
 use std::collections::HashSet;
 
 use egui::{CornerRadius, Stroke, Ui, Vec2};
@@ -10,19 +33,31 @@ use super::theme::{
 };
 use super::widgets::draw_pill;
 
+/// Active IOKit registry plane displayed in the System Devices tree card.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DevicePlaneView {
+    /// Complete live device and driver tree (`IOService` plane).
     IoService,
+    /// Apple Silicon firmware/hardware device tree (`IODeviceTree` plane).
     IoDeviceTree,
 }
 
+/// Persistent UI interaction state for the System Information tab (filters,
+/// expanded node IDs, selected inspector entries, and active registry plane).
 pub struct SysInfoViewState {
+    /// Selected IOKit plane for the System Devices tree.
     pub plane: DevicePlaneView,
+    /// Search filter query for the System Devices tree.
     pub sys_filter: String,
+    /// Search filter query for the USB Devices tree.
     pub usb_filter: String,
+    /// Set of expanded registry entry IDs in the System Devices tree.
     pub sys_expanded: HashSet<u64>,
+    /// Set of expanded registry entry IDs in the USB Devices tree.
     pub usb_expanded: HashSet<u64>,
+    /// Currently selected node ID in the System Devices inspector.
     pub selected_sys_node: Option<u64>,
+    /// Currently selected node ID in the USB Devices inspector.
     pub selected_usb_node: Option<u64>,
     initialized_defaults: bool,
 }
@@ -43,6 +78,7 @@ impl Default for SysInfoViewState {
 }
 
 impl SysInfoViewState {
+    /// Applies initial default tree expansion once a fresh [`SystemInfoSnapshot`] loads.
     pub fn ensure_default_expansion(&mut self, info: &SystemInfoSnapshot) {
         if self.initialized_defaults {
             return;
@@ -55,6 +91,7 @@ impl SysInfoViewState {
         expand_to_depth(&info.usb_devices, 6, &mut self.usb_expanded);
     }
 
+    /// Marks expansion defaults to be re-applied after a manual registry refresh.
     pub fn reset_for_refresh(&mut self) {
         self.initialized_defaults = false;
     }

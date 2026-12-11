@@ -1,3 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Custom `egui::Painter` telemetry widgets shared across OpenMacAnalysis tabs.
+//!
+//! Includes heat-colored CPU/GPU core tiles ([`draw_core_tile`]), compact status
+//! pills ([`draw_pill`]), multi-series anti-aliased time-series area graphs with
+//! interactive hover crosshairs ([`draw_time_series_graph`]), horizontal storage
+//! capacity bars ([`draw_storage_bar`]), and inline trend sparklines
+//! ([`draw_mini_sparkline`]).
+
 use egui::{
     Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
     Vec2, epaint::Vertex,
@@ -131,11 +155,17 @@ pub fn draw_pill(ui: &mut Ui, dot_color: Color32, label: &str, value: &str) {
     });
 }
 
+/// Descriptor for a single plotted data series inside [`draw_time_series_graph`].
 pub struct GraphSeries<'a> {
+    /// Series legend/tooltip label.
     pub name: &'a str,
+    /// Ordered numeric data points (oldest to newest).
     pub values: &'a [f32],
+    /// Primary stroke and highlight dot color.
     pub color: Color32,
+    /// Top alpha opacity (`0..=255`) for the vertical gradient area fill (`0` disables fill).
     pub fill_alpha: u8,
+    /// Polyline stroke thickness in logical points.
     pub stroke_width: f32,
 }
 

@@ -1,3 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Native macOS unified memory, swap, and memory pressure telemetry.
+//!
+//! Queries Mach `host_statistics64(HOST_VM_INFO64)` using the stable rev1 ABI
+//! layout (152 bytes / 38 `integer_t`s) alongside `sysctl` `hw.memsize`,
+//! `vm.swapusage`, and `kern.memorystatus_vm_pressure_level` to compute
+//! Activity-Monitor-consistent App, Wired, Compressed, Cached, and Free memory.
+
 use std::collections::VecDeque;
 use std::mem::size_of;
 
@@ -59,14 +82,20 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+/// macOS kernel memory pressure classification reported by
+/// `kern.memorystatus_vm_pressure_level`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryPressure {
+    /// Ample physical memory available (`level == 1`).
     Normal,
+    /// Elevated memory pressure; compressor/reclamation active (`level == 2`).
     Warning,
+    /// Severe memory pressure (`level == 4`).
     Critical,
 }
 
 impl MemoryPressure {
+    /// Returns a concise display label for the pressure level.
     pub fn label(&self) -> &'static str {
         match self {
             MemoryPressure::Normal => "Normal",
@@ -76,30 +105,49 @@ impl MemoryPressure {
     }
 }
 
+/// Single time-series sample of memory breakdown percentages (`0.0..=100.0`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryHistoryPoint {
+    /// Total used memory percentage (App + Wired + Compressed).
     pub used_pct: f32,
+    /// Kernel wired memory percentage.
     pub wired_pct: f32,
+    /// Compressed memory percentage.
     pub compressed_pct: f32,
+    /// File-backed & purgeable cached memory percentage.
     pub cached_pct: f32,
 }
 
+/// Point-in-time snapshot of unified memory allocation, swap, pressure, and history.
 #[derive(Clone, Debug)]
 pub struct MemorySnapshot {
+    /// Total installed physical RAM in bytes (`hw.memsize`).
     pub total_bytes: u64,
+    /// Total used memory in bytes (`app + wired + compressed`).
     pub used_bytes: u64,
+    /// Anonymous non-purgeable application memory in bytes.
     pub app_bytes: u64,
+    /// Non-pageable kernel wired memory in bytes.
     pub wired_bytes: u64,
+    /// Memory held inside the macOS virtual memory compressor in bytes.
     pub compressed_bytes: u64,
+    /// File-backed and purgeable cached pages in bytes.
     pub cached_bytes: u64,
+    /// Remaining available memory (`total - used`) in bytes.
     pub available_bytes: u64,
+    /// Currently used swap space in bytes (`vm.swapusage`).
     pub swap_used_bytes: u64,
+    /// Total allocated swap space in bytes (`vm.swapusage`).
     pub swap_total_bytes: u64,
+    /// Total used memory percentage (`0.0..=100.0`).
     pub used_pct: f32,
+    /// Kernel memory pressure level.
     pub pressure: MemoryPressure,
+    /// Rolling history of memory percentage breakdowns.
     pub history: VecDeque<MemoryHistoryPoint>,
 }
 
+/// Stateful collector for macOS unified memory and swap telemetry.
 pub struct MemoryCollector {
     total_bytes: u64,
     page_size: u64,

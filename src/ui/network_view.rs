@@ -1,3 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Network tab UI rendering the live Wireless Connection Speed graphs, wireless
+//! radio and routing/DNS details, and the active/all BSD network interfaces list.
+
 use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::metrics::network::{NetworkInterfaceInfo, NetworkSnapshot, WifiInfo, format_mbps};
@@ -10,8 +29,10 @@ use super::theme::{
 };
 use super::widgets::{GraphSeries, draw_pill, draw_time_series_graph};
 
+/// Persistent UI interaction state for the Network tab.
 #[derive(Default)]
 pub struct NetworkViewState {
+    /// When `true`, displays inactive, loopback, and virtual tunnel interfaces alongside active ones.
     pub show_all_interfaces: bool,
 }
 

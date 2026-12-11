@@ -1,3 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Main application shell, tab strip navigation, and System Usage dashboard view.
+//!
+//! Coordinates the top hardware header bar, refresh/pause sampling controls,
+//! the three-tab navigation strip (`System Usage`, `System Information`, and
+//! `Network`), asynchronous background scanning for IOKit device trees, and the
+//! primary graphical dashboard cards (CPU Cores, Graphics Cores, Memory Usage,
+//! and Disk Usage & I/O).
+
 pub mod network_view;
 pub mod sysinfo_view;
 pub mod theme;
@@ -29,8 +53,11 @@ use widgets::{
 /// Top-level tab strip sections for OpenMacAnalysis.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ToolSection {
+    /// Live graphical CPU, GPU, Memory, and Disk dashboard.
     SystemUsage,
+    /// Hardware & OS details with full System Devices and USB Devices trees.
     SystemInfo,
+    /// Wireless connection speed graph, radio/routing details, and network interfaces.
     Network,
 }
 
@@ -69,6 +96,8 @@ impl RefreshRate {
     }
 }
 
+/// Root `eframe::App` state managing live telemetry sampling, tab navigation,
+/// and per-tab interactive view state.
 pub struct OpenMacApp {
     engine: TelemetryEngine,
     snapshot: SystemSnapshot,
@@ -84,6 +113,8 @@ pub struct OpenMacApp {
 }
 
 impl OpenMacApp {
+    /// Initializes the telemetry engine, captures an initial snapshot, and sets
+    /// the opening tab to [`ToolSection::SystemUsage`].
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let mut engine = TelemetryEngine::new(DEFAULT_HISTORY_LEN);
         // Take an initial snapshot immediately (CPU delta starts fresh on the next tick).

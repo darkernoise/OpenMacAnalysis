@@ -1,22 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Visual design tokens, dark macOS theme setup, and perceptual heat-color utilities.
+//!
+//! Centralizes background, surface, text, and accent [`egui::Color32`] constants
+//! alongside [`usage_color`] for mapping `0..=100%` utilization metrics to a
+//! smooth teal-emerald -> amber -> orange -> crimson palette.
+
 use egui::{Color32, CornerRadius, Margin, Stroke};
 
+/// Primary window canvas background color.
 pub const BG_BASE: Color32 = Color32::from_rgb(13, 15, 20);
+/// Top application header background color.
 pub const HEADER_BG: Color32 = Color32::from_rgb(18, 21, 28);
+/// Elevated dashboard card background color.
 pub const CARD_BG: Color32 = Color32::from_rgb(21, 25, 34);
+/// Subtle border stroke color for cards, pills, and wells.
 pub const CARD_BORDER: Color32 = Color32::from_rgb(38, 45, 60);
+/// Recessed inner well background color for plots, tiles, and tree views.
 pub const WELL_BG: Color32 = Color32::from_rgb(14, 17, 24);
+/// Horizontal gridline stroke color for time-series graphs.
 pub const GRID_LINE: Color32 = Color32::from_rgb(34, 41, 55);
 
+/// High-contrast primary foreground text color.
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 249);
+/// Secondary label and metadata text color.
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(165, 176, 196);
+/// Muted caption and axis text color.
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(108, 120, 142);
 
+/// Cyan accent used for wireless speed, disk reads, and user CPU pills.
 pub const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
+/// Blue accent used for active tabs, memory usage, and download series.
 pub const ACCENT_BLUE: Color32 = Color32::from_rgb(96, 165, 250);
+/// Violet accent used for compressed memory, USB nodes, and load averages.
 pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
+/// Emerald accent used for healthy/connected indicators and cached memory.
 pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(52, 211, 153);
+/// Amber accent used for warnings, uploads, and disk writes.
 pub const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+/// Orange accent used for system CPU, wired memory, and elevated loads.
 pub const ACCENT_ORANGE: Color32 = Color32::from_rgb(251, 146, 60);
+/// Red accent used for critical memory pressure and peak utilization.
 pub const ACCENT_RED: Color32 = Color32::from_rgb(248, 113, 113);
 
 /// Smooth perceptual heat color ramp from idle (cool emerald-teal) -> moderate (amber) -> high (coral-red).
@@ -49,10 +87,12 @@ pub fn usage_color(pct: f32) -> Color32 {
     }
 }
 
+/// Returns a copy of `c` with its alpha channel replaced by `alpha`.
 pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
 }
 
+/// Linearly interpolates RGB channels between `a` and `b` by factor `t` in `0.0..=1.0`.
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let r = a.r() as f32 + (b.r() as f32 - a.r() as f32) * t;
@@ -61,6 +101,7 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(r.round() as u8, g.round() as u8, bl.round() as u8)
 }
 
+/// Builds the standard elevated card [`egui::Frame`] used across dashboard sections.
 pub fn card_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(CARD_BG)
@@ -69,6 +110,7 @@ pub fn card_frame() -> egui::Frame {
         .inner_margin(Margin::same(14))
 }
 
+/// Applies the OpenMacAnalysis dark theme palette to the global [`egui::Context`].
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = BG_BASE;

@@ -1,3 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Native macOS wireless (`CoreWLAN`) and BSD network interface (`getifaddrs`) telemetry.
+//!
+//! Queries `CWWiFiClient`/`CWInterface` through the Objective-C runtime inside an
+//! autorelease pool to read live negotiated Wi-Fi PHY transmit rates (Mbps),
+//! RSSI, noise floor, channel/band/width, PHY standard (up through Wi-Fi 7
+//! `802.11be`), and security mode. Combines this with `libc::getifaddrs` byte
+//! and packet counters for per-interface live transfer rates and cached routing
+//! and DNS discovery.
+
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -14,30 +39,49 @@ unsafe extern "C" {
     fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
+/// Wireless radio status, PHY link speed, and throughput metrics from `CoreWLAN` and `getifaddrs`.
 #[derive(Clone, Debug, Default)]
 pub struct WifiInfo {
+    /// BSD interface name for the wireless adapter (typically `"en0"`).
     pub interface_name: String,
+    /// Whether a `CWInterface` object was exposed by `CoreWLAN`.
     pub available: bool,
+    /// Whether the Wi-Fi radio power is currently enabled.
     pub power_on: bool,
+    /// Whether the interface is actively associated/connected.
     pub connected: bool,
+    /// Associated network SSID, if permitted by macOS privacy controls.
     pub ssid: Option<String>,
+    /// Regulatory country code reported by the Wi-Fi driver (e.g. `"US"`).
     pub country_code: Option<String>,
+    /// Hardware Ethernet/Wi-Fi MAC address.
     pub hardware_mac: Option<String>,
+    /// Active 802.11 PHY mode (e.g. `"802.11be (Wi-Fi 7)"`, `"802.11ax (Wi-Fi 6 / 6E)"`).
     pub phy_mode: String,
+    /// Active Wi-Fi security mode (e.g. `"WPA3 Personal"`).
     pub security: String,
+    /// Active Wi-Fi channel number.
     pub channel_number: i64,
+    /// Active Wi-Fi frequency band (`"2.4 GHz"`, `"5 GHz"`, `"6 GHz"`).
     pub channel_band: String,
+    /// Active channel width (`"20 MHz"` through `"320 MHz"`).
     pub channel_width: String,
+    /// Received Signal Strength Indicator in dBm.
     pub rssi_dbm: i64,
+    /// Measured RF noise floor in dBm.
     pub noise_dbm: i64,
+    /// Signal-to-noise ratio (`rssi_dbm - noise_dbm`) in dB.
     pub snr_db: i64,
+    /// Live negotiated wireless PHY transmit rate in Mbps (`CWInterface.transmitRate`).
     pub transmit_rate_mbps: f64,
+    /// Live wireless interface download throughput in Mbps.
     pub rx_mbps: f64,
+    /// Live wireless interface upload throughput in Mbps.
     pub tx_mbps: f64,
 }
 
 impl WifiInfo {
-    /// Converts RSSI in dBm (-95..-30) to a 0..100 signal quality percentage.
+    /// Converts RSSI in dBm (`-95..-30`) to a `0..100` signal quality percentage.
     pub fn signal_quality_pct(&self) -> f32 {
         if !self.connected || self.rssi_dbm == 0 {
             return 0.0;
@@ -45,6 +89,7 @@ impl WifiInfo {
         (((self.rssi_dbm as f32) + 95.0) / 55.0 * 100.0).clamp(0.0, 100.0)
     }
 
+    /// Returns a qualitative signal rating (`"Excellent"`, `"Good"`, `"Fair"`, `"Weak"`, or `"Disconnected"`).
     pub fn signal_rating(&self) -> &'static str {
         if !self.connected || self.rssi_dbm == 0 {
             return "Disconnected";
@@ -58,54 +103,93 @@ impl WifiInfo {
     }
 }
 
+/// Single time-series sample of wireless PHY link speed and live transfer rates in Mbps.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WirelessSpeedPoint {
+    /// Negotiated PHY link speed in Mbps.
     pub link_speed_mbps: f32,
+    /// Live Wi-Fi download throughput in Mbps.
     pub rx_mbps: f32,
+    /// Live Wi-Fi upload throughput in Mbps.
     pub tx_mbps: f32,
 }
 
+/// Addressing, link state, live rate, and cumulative traffic counters for a single BSD interface.
 #[derive(Clone, Debug, Default)]
 pub struct NetworkInterfaceInfo {
+    /// BSD interface name (e.g. `"en0"`, `"utun0"`, `"lo0"`).
     pub name: String,
+    /// Human-readable classification (e.g. `"Wi-Fi"`, `"Ethernet / Thunderbolt"`, `"VPN / Tunnel"`).
     pub kind: String,
+    /// Whether `IFF_UP` is set.
     pub is_up: bool,
+    /// Whether `IFF_RUNNING` is set.
     pub is_running: bool,
+    /// Whether this interface matches the system's Wi-Fi interface.
     pub is_wireless: bool,
+    /// Whether `IFF_LOOPBACK` is set.
     pub is_loopback: bool,
+    /// Hardware MAC address extracted from `AF_LINK` `sockaddr_dl`, if present.
     pub mac_address: Option<String>,
+    /// Assigned IPv4 addresses with CIDR prefix lengths.
     pub ipv4_addrs: Vec<String>,
+    /// Assigned IPv6 addresses.
     pub ipv6_addrs: Vec<String>,
+    /// Interface Maximum Transmission Unit in bytes.
     pub mtu: u32,
+    /// Nominal interface baud rate reported by `if_data.ifi_baudrate`.
     pub baudrate_bps: u64,
+    /// Cumulative received bytes since boot.
     pub rx_bytes_total: u64,
+    /// Cumulative transmitted bytes since boot.
     pub tx_bytes_total: u64,
+    /// Cumulative received packet count.
     pub rx_packets: u64,
+    /// Cumulative transmitted packet count.
     pub tx_packets: u64,
+    /// Cumulative receive error count.
     pub rx_errors: u64,
+    /// Cumulative transmit error count.
     pub tx_errors: u64,
+    /// Live download rate in bytes per second.
     pub rx_bytes_per_sec: f64,
+    /// Live upload rate in bytes per second.
     pub tx_bytes_per_sec: f64,
 }
 
+/// Cached default routing gateway and DNS resolver configuration.
 #[derive(Clone, Debug, Default)]
 pub struct RouteDnsInfo {
+    /// Default IPv4 gateway address.
     pub default_gateway: Option<String>,
+    /// Primary outbound interface name for the default route.
     pub primary_interface: Option<String>,
+    /// Configured DNS nameserver IP addresses.
     pub dns_servers: Vec<String>,
+    /// Configured DNS search domains.
     pub search_domains: Vec<String>,
 }
 
+/// Point-in-time snapshot of wireless telemetry, interfaces, live rates, and routing/DNS info.
 #[derive(Clone, Debug)]
 pub struct NetworkSnapshot {
+    /// Current Wi-Fi adapter state and radio metrics.
     pub wifi: WifiInfo,
+    /// Rolling time-series history of wireless link speed and Rx/Tx Mbps.
     pub wifi_history: VecDeque<WirelessSpeedPoint>,
+    /// Session peak negotiated wireless link speed in Mbps.
     pub peak_link_speed_mbps: f64,
+    /// Session peak live wireless download speed in Mbps.
     pub peak_wifi_rx_mbps: f64,
+    /// Session peak live wireless upload speed in Mbps.
     pub peak_wifi_tx_mbps: f64,
+    /// Aggregate live download bytes/sec across all active non-loopback interfaces.
     pub total_rx_bytes_per_sec: f64,
+    /// Aggregate live upload bytes/sec across all active non-loopback interfaces.
     pub total_tx_bytes_per_sec: f64,
+    /// Enumerated BSD network interfaces sorted with Wi-Fi and active interfaces first.
     pub interfaces: Vec<NetworkInterfaceInfo>,
+    /// Cached default gateway and DNS server details.
     pub route_dns: RouteDnsInfo,
 }
 
@@ -115,6 +199,7 @@ struct PrevIfCounters {
     tx_bytes: u64,
 }
 
+/// Stateful collector for CoreWLAN Wi-Fi metrics, per-interface BSD byte deltas, and routing/DNS.
 pub struct NetworkCollector {
     prev_counters: HashMap<String, PrevIfCounters>,
     prev_time: Instant,
@@ -412,6 +497,7 @@ fn query_corewlan_wifi() -> WifiInfo {
     WifiInfo::default()
 }
 
+/// Translates a `CoreWLAN` `CWPHYMode` integer code into a readable 802.11 / Wi-Fi standard label.
 pub fn format_phy_mode(code: i64) -> &'static str {
     match code {
         1 => "802.11a",
@@ -425,6 +511,7 @@ pub fn format_phy_mode(code: i64) -> &'static str {
     }
 }
 
+/// Translates a `CoreWLAN` `CWChannelBand` integer code into a frequency band label.
 pub fn format_channel_band(code: i64) -> &'static str {
     match code {
         1 => "2.4 GHz",
@@ -434,6 +521,7 @@ pub fn format_channel_band(code: i64) -> &'static str {
     }
 }
 
+/// Translates a `CoreWLAN` `CWChannelWidth` integer code into a channel width label.
 pub fn format_channel_width(code: i64) -> &'static str {
     match code {
         1 => "20 MHz",
@@ -445,6 +533,7 @@ pub fn format_channel_width(code: i64) -> &'static str {
     }
 }
 
+/// Translates a `CoreWLAN` `CWSecurity` integer code into a Wi-Fi security label.
 pub fn format_cw_security(code: i64) -> &'static str {
     match code {
         0 => "Open (None)",
@@ -467,6 +556,7 @@ pub fn format_cw_security(code: i64) -> &'static str {
     }
 }
 
+/// Formats a network speed given in Mbps into `Gbps`, `Mbps`, or `Kbps`.
 pub fn format_mbps(mbps: f64) -> String {
     if mbps >= 1000.0 {
         format!("{:.2} Gbps", mbps / 1000.0)

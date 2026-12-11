@@ -1,3 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Safe Rust wrappers around macOS `IOKit` and `CoreFoundation` C APIs.
+//!
+//! Provides RAII ownership guards ([`CfOwned`] and [`IoObject`]) to guarantee
+//! deterministic `CFRelease` / `IOObjectRelease` cleanup, dictionary value
+//! extractors for `PerformanceStatistics` and device metadata, and recursive
+//! IORegistry plane traversal helpers (`IOService`, `IODeviceTree`, `IOUSB`).
+
 #![allow(non_camel_case_types, non_upper_case_globals, dead_code)]
 
 use std::ffi::{CStr, CString};

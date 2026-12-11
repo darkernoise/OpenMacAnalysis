@@ -1,3 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Native macOS Apple Silicon telemetry aggregation and unit formatting.
+//!
+//! This module coordinates the individual hardware and OS telemetry collectors
+//! (`cpu`, `gpu`, `memory`, `disk`, `network`, and on-demand `sysinfo`) into a
+//! single [`TelemetryEngine`] that produces immutable [`SystemSnapshot`] frames
+//! for the UI layer.
+
 pub mod cpu;
 pub mod disk;
 pub mod gpu;
@@ -12,17 +35,26 @@ use gpu::{GpuCollector, GpuSnapshot};
 use memory::{MemoryCollector, MemorySnapshot};
 use network::{NetworkCollector, NetworkSnapshot};
 
+/// Default number of rolling time-series samples retained per graph.
 pub const DEFAULT_HISTORY_LEN: usize = 120;
 
+/// Combined point-in-time snapshot of live system telemetry across all subsystems.
 #[derive(Clone, Debug)]
 pub struct SystemSnapshot {
+    /// Per-core and cluster CPU utilization, load averages, and history.
     pub cpu: CpuSnapshot,
+    /// Apple Silicon GPU core count, utilization stages, and GPU memory stats.
     pub gpu: GpuSnapshot,
+    /// Unified memory allocation breakdown, swap usage, pressure, and history.
     pub memory: MemorySnapshot,
+    /// Mounted volume storage capacities and live block storage Read/Write I/O.
     pub disk: DiskSnapshot,
+    /// Wireless PHY link speed, radio details, interfaces, and routing/DNS info.
     pub network: NetworkSnapshot,
 }
 
+/// Stateful telemetry engine that maintains previous counter samples and rolling
+/// history buffers across all live macOS collectors.
 pub struct TelemetryEngine {
     cpu: CpuCollector,
     gpu: GpuCollector,
@@ -32,6 +64,8 @@ pub struct TelemetryEngine {
 }
 
 impl TelemetryEngine {
+    /// Creates a new [`TelemetryEngine`] retaining up to `history_len` samples
+    /// per rolling time-series ring buffer.
     pub fn new(history_len: usize) -> Self {
         Self {
             cpu: CpuCollector::new(history_len),
@@ -42,6 +76,7 @@ impl TelemetryEngine {
         }
     }
 
+    /// Samples every live subsystem and returns an updated [`SystemSnapshot`].
     pub fn sample(&mut self) -> SystemSnapshot {
         SystemSnapshot {
             cpu: self.cpu.sample(),
@@ -53,8 +88,8 @@ impl TelemetryEngine {
     }
 }
 
-/// Format byte sizes in decimal macOS style (GB / MB / TB) or binary GiB clearly.
-/// macOS Activity Monitor & Finder display GB in base-10 for disks and base-2 GiB for RAM.
+/// Formats RAM/unified memory byte counts using base-2 units (`GB`, `MB`, `KB`),
+/// matching macOS Activity Monitor conventions.
 pub fn format_ram_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;
@@ -71,6 +106,8 @@ pub fn format_ram_bytes(bytes: u64) -> String {
     }
 }
 
+/// Formats storage and transfer byte totals using base-10 SI units (`TB`, `GB`, `MB`, `KB`),
+/// matching macOS Finder conventions.
 pub fn format_disk_bytes(bytes: u64) -> String {
     const KB: f64 = 1_000.0;
     const MB: f64 = 1_000_000.0;
@@ -90,6 +127,7 @@ pub fn format_disk_bytes(bytes: u64) -> String {
     }
 }
 
+/// Formats byte throughput rates in SI units (`GB/s`, `MB/s`, `KB/s`, `B/s`).
 pub fn format_throughput(bytes_per_sec: f64) -> String {
     const KB: f64 = 1_000.0;
     const MB: f64 = 1_000_000.0;

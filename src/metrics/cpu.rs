@@ -1,3 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Native Apple Silicon CPU per-core telemetry and `sysctl` query helpers.
+//!
+//! Detects Apple Silicon heterogeneous core clusters (`hw.perflevel*`, such as
+//! Super, Performance, and Efficiency cores) via `sysctlbyname`, samples
+//! per-core CPU tick counters via Mach `host_processor_info`
+//! (`PROCESSOR_CPU_LOAD_INFO`), and computes rolling overall and per-core usage
+//! percentages alongside POSIX `getloadavg`.
+
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::mem::size_of;
@@ -25,33 +49,55 @@ unsafe extern "C" {
     fn vm_deallocate(target_task: u32, address: usize, size: usize) -> i32;
 }
 
+/// Description of a heterogeneous Apple Silicon CPU performance cluster
+/// (for example, Super, Performance, or Efficiency cores).
 #[derive(Clone, Debug)]
 pub struct PerfCluster {
+    /// Human-readable cluster name reported by `hw.perflevelN.name`.
     pub name: String,
+    /// Number of logical cores belonging to this performance cluster.
     pub core_count: usize,
+    /// Indices into [`CpuSnapshot::cores`] belonging to this cluster.
     pub core_indices: Vec<usize>,
 }
 
+/// Instantaneous utilization breakdown for a single CPU core.
 #[derive(Clone, Debug, Default)]
 pub struct CoreUsage {
+    /// Zero-based logical core index reported by XNU.
     pub core_id: usize,
+    /// Name of the performance cluster this core belongs to.
     pub cluster_name: String,
+    /// Combined non-idle CPU utilization percentage (`0.0..=100.0`).
     pub total_pct: f32,
+    /// User-space (plus nice) utilization percentage (`0.0..=100.0`).
     pub user_pct: f32,
+    /// Kernel/system utilization percentage (`0.0..=100.0`).
     pub system_pct: f32,
+    /// Idle percentage (`0.0..=100.0`).
     pub idle_pct: f32,
 }
 
+/// Point-in-time snapshot of CPU topology, per-core usage, load averages, and history.
 #[derive(Clone, Debug)]
 pub struct CpuSnapshot {
+    /// CPU brand string from `machdep.cpu.brand_string` (e.g. `"Apple M5 Pro"`).
     pub brand: String,
+    /// Total number of logical CPU cores.
     pub total_cores: usize,
+    /// Detected Apple Silicon performance clusters ordered highest tier first.
     pub clusters: Vec<PerfCluster>,
+    /// Per-core utilization metrics indexed by logical core ID.
     pub cores: Vec<CoreUsage>,
+    /// Mean total CPU utilization across all cores (`0.0..=100.0`).
     pub overall_pct: f32,
+    /// Mean user-space CPU utilization across all cores (`0.0..=100.0`).
     pub overall_user_pct: f32,
+    /// Mean kernel/system CPU utilization across all cores (`0.0..=100.0`).
     pub overall_system_pct: f32,
+    /// 1-minute, 5-minute, and 15-minute Unix load averages.
     pub load_avg: [f64; 3],
+    /// Rolling history of overall CPU utilization percentages.
     pub history_pct: VecDeque<f32>,
 }
 
@@ -63,6 +109,7 @@ struct CoreTicks {
     nice: u64,
 }
 
+/// Stateful collector for per-core Mach CPU tick deltas and cluster metadata.
 pub struct CpuCollector {
     brand: String,
     clusters: Vec<PerfCluster>,
@@ -282,6 +329,7 @@ fn read_load_avg() -> [f64; 3] {
     avg
 }
 
+/// Queries a UTF-8 string value from macOS `sysctlbyname`.
 pub fn sysctl_string(name: &str) -> Option<String> {
     let c_name = CString::new(name).ok()?;
     let mut size: libc::size_t = 0;
@@ -317,6 +365,7 @@ pub fn sysctl_string(name: &str) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+/// Queries an unsigned integer (`u64` or `u32`/`i32`) value from macOS `sysctlbyname`.
 pub fn sysctl_u64(name: &str) -> Option<u64> {
     let c_name = CString::new(name).ok()?;
     let mut val_u64: u64 = 0;
@@ -356,6 +405,7 @@ pub fn sysctl_u64(name: &str) -> Option<u64> {
     }
 }
 
+/// Queries a fixed-size C struct `T` directly from macOS `sysctlbyname`.
 pub fn sysctl_bytes<T: Default>(name: &str) -> Option<T> {
     let c_name = CString::new(name).ok()?;
     let mut val = T::default();

@@ -1,3 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Joel Blackthorne
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Native Apple Silicon GPU telemetry via macOS `IOKit` (`IOAccelerator`).
+//!
+//! Reads GPU model name, `gpu-core-count`, and live `PerformanceStatistics`
+//! (`Device Utilization %`, `Renderer Utilization %`, `Tiler Utilization %`,
+//! and unified GPU memory usage) directly from the `IOAccelerator` service,
+//! with a one-time `system_profiler SPDisplaysDataType` fallback for core count
+//! discovery when IORegistry properties are unavailable.
+
 use std::collections::VecDeque;
 use std::process::Command;
 
@@ -5,19 +29,30 @@ use super::cpu::sysctl_string;
 #[cfg(target_os = "macos")]
 use super::iokit::{dict_get_dict, dict_get_i64, dict_get_string, visit_matching_services};
 
+/// Point-in-time snapshot of Apple Silicon GPU metadata, stage utilization, and history.
 #[derive(Clone, Debug)]
 pub struct GpuSnapshot {
+    /// GPU model identifier (e.g. `"Apple M5 Pro"`).
     pub model: String,
+    /// Number of physical Apple Silicon GPU cores.
     pub core_count: usize,
+    /// Overall GPU device utilization percentage (`0.0..=100.0`).
     pub device_pct: f32,
+    /// Fragment/shader renderer utilization percentage (`0.0..=100.0`).
     pub renderer_pct: f32,
+    /// Geometry/tiler stage utilization percentage (`0.0..=100.0`).
     pub tiler_pct: f32,
+    /// Unified memory bytes currently in active use by the GPU.
     pub in_use_mem_bytes: u64,
+    /// Unified memory bytes allocated for GPU workloads.
     pub alloc_mem_bytes: u64,
+    /// Whether live IOKit `PerformanceStatistics` were readable in this sample.
     pub telemetry_available: bool,
+    /// Rolling history of overall GPU device utilization percentages.
     pub history_device_pct: VecDeque<f32>,
 }
 
+/// Stateful collector for Apple Silicon GPU utilization and core metadata.
 pub struct GpuCollector {
     cached_model: String,
     cached_core_count: usize,
