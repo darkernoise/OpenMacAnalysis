@@ -24,6 +24,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="OpenMacAnalysis"
 APP_DIR="$ROOT_DIR/dist/${APP_NAME}.app"
+ZIP_PATH="$ROOT_DIR/dist/${APP_NAME}-macOS-arm64.zip"
 BIN_NAME="open-mac-analysis"
 
 echo "Building release binary for native Apple Silicon (aarch64-apple-darwin)..."
@@ -67,4 +68,8 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 </plist>
 EOF
 
+rm -f "$ZIP_PATH"
+ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+
 echo "Bundled native Apple Silicon app at: $APP_DIR"
+echo "Packaged macOS installation archive at: $ZIP_PATH"

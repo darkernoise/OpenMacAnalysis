@@ -2,6 +2,20 @@
 
 Native Apple Silicon (`arm64`) macOS system analysis and utility suite written in Rust with `eframe`/`egui` (`wgpu` Metal renderer) and direct macOS `Mach`, `sysctl`, `IOKit`, `CoreWLAN`, `libproc`, and BSD `getifaddrs` telemetry.
 
+## Download & Installation (macOS Apple Silicon)
+
+Download the pre-built native Apple Silicon (`arm64`, macOS 13+) installation package directly from the repository:
+
+- **Direct Download (GitHub)**: [OpenMacAnalysis-macOS-arm64.zip](https://github.com/darkernoise/OpenMacAnalysis/raw/main/dist/OpenMacAnalysis-macOS-arm64.zip)
+- **Repository Package Folder**: [`dist/`](dist/) ([`OpenMacAnalysis-macOS-arm64.zip`](dist/OpenMacAnalysis-macOS-arm64.zip) · [`OpenMacAnalysis.app`](dist/OpenMacAnalysis.app))
+
+### Install Steps
+
+1. Download **[OpenMacAnalysis-macOS-arm64.zip](https://github.com/darkernoise/OpenMacAnalysis/raw/main/dist/OpenMacAnalysis-macOS-arm64.zip)**.
+2. Double-click the `.zip` archive in Finder to extract **`OpenMacAnalysis.app`**.
+3. Drag **`OpenMacAnalysis.app`** into your **`/Applications`** folder.
+4. Launch **OpenMacAnalysis**. Because this open-source build is not notarized with an Apple Developer ID, on first launch **Control-click** `OpenMacAnalysis.app` → **Open** (or run `xattr -dr com.apple.quarantine /Applications/OpenMacAnalysis.app` in Terminal).
+
 ## Screenshots
 
 *(All screenshots below were captured natively using `--redact`, masking serial numbers, hardware UUIDs, hostnames, IPv4/IPv6 addresses, MAC addresses, Wi-Fi SSIDs, and local usernames.)*
@@ -45,7 +59,7 @@ Native Apple Silicon (`arm64`) macOS system analysis and utility suite written i
   - **DNS Query**: Record lookups (`A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `PTR`, `ANY`) via `/usr/bin/dig` with structured Answers table and optional custom resolver
   - **Route Display**: Filterable IPv4/IPv6 kernel routing table (`/usr/sbin/netstat -rn`) plus live streaming `/usr/sbin/traceroute`
   - **Whois**: Domain & IP `/usr/bin/whois` lookups with extracted registration highlights and live output filtering
-  - **Network Speed Test**: Native macOS `/usr/bin/networkQuality` test with visual Download Mbps, Upload Mbps, Responsiveness (RPM), and Idle/Loaded Latency gauges
+  - **Network Speed Test**: Native macOS `/usr/bin/networkQuality` test with visual Download Mbps, Upload Mbps, Responsiveness (RPM), and Idle/Loaded Latency gauges, automatic CSV history logging (`~/Library/Application Support/OpenMacAnalysis/speed_test_history.csv`), and historical Download & Upload comparison graphs
 - **Privacy Redaction Mode**
   - Launch with `--redact` to safely share live views or bug reports with serial numbers, hardware UUIDs, hostnames, IP/MAC addresses, Wi-Fi SSIDs, and local usernames masked.
 
@@ -56,6 +70,7 @@ Native Apple Silicon (`arm64`) macOS system analysis and utility suite written i
 - `src/main.rs` — Application entry point, CLI flags (`--redact`, `--capture-screenshots`), and native macOS window viewport setup.
 - `src/metrics/` — Native macOS telemetry collectors (`cpu`, `gpu`, `memory`, `disk`, `sysinfo`, `network`, `processes`, `tools`, `redact`, and `iokit` FFI helpers).
 - `src/ui/` — Dashboard UI shell (`mod`), dark theme (`theme`), reusable charts & core tiles (`widgets`), System Information tab (`sysinfo_view`), Network tab (`network_view`), Processes tab (`processes_view`), and Tools tab (`tools_view`).
+- `dist/` — Pre-built native Apple Silicon bundle (`OpenMacAnalysis.app`) and downloadable installation archive (`OpenMacAnalysis-macOS-arm64.zip`).
 - `docs/screenshots/` — Redacted screenshots of all five application tabs.
 
 ## Build & Run
