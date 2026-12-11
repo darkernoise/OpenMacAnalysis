@@ -18,12 +18,16 @@
 //! (kernel routing table + Traceroute), Whois, and Network Speed Test
 //! (`networkQuality`) with non-blocking streaming output and live graphs.
 
+use std::path::PathBuf;
+
 use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
+use crate::metrics::network::format_mbps;
 use crate::metrics::tools::{
-    DnsSummary, PingStats, RouteEntry, RunningToolJob, SpeedTestResult, ToolEvent, WhoisHighlights,
-    parse_dig_output, parse_network_quality_output, parse_whois_highlights, query_routing_table,
-    validate_host_input,
+    DnsSummary, PingStats, RouteEntry, RunningToolJob, SpeedTestHistoryEntry, SpeedTestResult,
+    ToolEvent, WhoisHighlights, append_speed_test_history, default_speed_history_path,
+    load_speed_test_history, parse_dig_output, parse_network_quality_output,
+    parse_whois_highlights, query_routing_table, validate_host_input,
 };
 
 use super::theme::{
@@ -222,6 +226,14 @@ pub struct ToolsViewState {
     speed_result: SpeedTestResult,
     /// Validation or non-zero exit error message for the speed test.
     speed_error: Option<String>,
+    /// Filesystem path to the persistent CSV history file (`speed_test_history.csv`).
+    speed_history_path: PathBuf,
+    /// Chronological historical speed test entries loaded from and appended to CSV.
+    speed_history: Vec<SpeedTestHistoryEntry>,
+    /// Tracks whether the CSV history has been loaded from disk at least once.
+    speed_history_loaded: bool,
+    /// Optional non-fatal CSV persistence warning or error message.
+    speed_history_error: Option<String>,
 }
 
 impl Default for ToolsViewState {
@@ -275,6 +287,10 @@ impl Default for ToolsViewState {
             speed_lines: Vec::new(),
             speed_result: SpeedTestResult::default(),
             speed_error: None,
+            speed_history_path: default_speed_history_path(),
+            speed_history: Vec::new(),
+            speed_history_loaded: false,
+            speed_history_error: None,
         }
     }
 }
@@ -442,6 +458,14 @@ impl ToolsViewState {
                                 Some(format!("networkQuality exited with status {code}"));
                         }
                         self.speed_result = parse_network_quality_output(&self.speed_lines);
+                        if !cancelled {
+                            if let Some(entry) = SpeedTestHistoryEntry::from_result(
+                                &self.speed_result,
+                                self.speed_sequential,
+                            ) {
+                                self.record_speed_test_entry(entry);
+                            }
+                        }
                         finished = true;
                     }
                     ToolEvent::Error(e) => {
@@ -482,6 +506,39 @@ impl ToolsViewState {
                 self.routes_error = Some(e);
             }
         }
+    }
+
+    /// Loads (or reloads) historical speed test runs from `speed_history_path`.
+    pub fn reload_speed_history(&mut self) {
+        self.speed_history_loaded = true;
+        match load_speed_test_history(&self.speed_history_path) {
+            Ok(entries) => {
+                self.speed_history = entries;
+                self.speed_history_error = None;
+            }
+            Err(err) => {
+                self.speed_history_error = Some(err);
+            }
+        }
+    }
+
+    /// Appends a completed [`SpeedTestHistoryEntry`] to the CSV log and in-memory history list.
+    ///
+    /// # Parameters
+    /// - `entry`: Completed speed test measurement record to persist.
+    fn record_speed_test_entry(&mut self, entry: SpeedTestHistoryEntry) {
+        if !self.speed_history_loaded {
+            self.reload_speed_history();
+        }
+        match append_speed_test_history(&self.speed_history_path, &entry) {
+            Ok(()) => {
+                self.speed_history_error = None;
+            }
+            Err(err) => {
+                self.speed_history_error = Some(err);
+            }
+        }
+        self.speed_history.push(entry);
     }
 
     /// Populates representative redacted sample state for automated documentation screenshots.
@@ -630,7 +687,7 @@ pub fn render_tools_tab(
         ActiveTool::Dns => render_dns_tool(ui, ctx, state),
         ActiveTool::Route => render_route_tool(ui, ctx, redact, state),
         ActiveTool::Whois => render_whois_tool(ui, ctx, state),
-        ActiveTool::SpeedTest => render_speed_test_tool(ui, ctx, state),
+        ActiveTool::SpeedTest => render_speed_test_tool(ui, ctx, redact, state),
     }
 }
 
@@ -1410,13 +1467,24 @@ fn render_whois_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewStat
 }
 
 /// Renders the macOS native Speed Test (`networkQuality`) sub-tool card with sequential/interface
-/// options, four live gauge cards (Download, Upload, Responsiveness, Latency), and raw output console.
+/// options, four live gauge cards (Download, Upload, Responsiveness, Latency), raw output console,
+/// and two bottom historical CSV graphs comparing download and upload speeds across all runs.
 ///
 /// # Parameters
 /// - `ui`: Target `egui` layout region.
 /// - `ctx`: Global `egui` context cloned into the `/usr/bin/networkQuality` job repaint callback.
-/// - `state`: Mutable [`ToolsViewState`] storing speed test options, job handle, parsed gauges, and lines.
-fn render_speed_test_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsViewState) {
+/// - `redact`: When `true`, masks the local username in the displayed CSV file path.
+/// - `state`: Mutable [`ToolsViewState`] storing speed test options, job handle, parsed gauges,
+///   output lines, and historical CSV entries.
+fn render_speed_test_tool(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    redact: bool,
+    state: &mut ToolsViewState,
+) {
+    if !state.speed_history_loaded {
+        state.reload_speed_history();
+    }
     let running = state.speed_job.is_some();
 
     card_frame().show(ui, |ui| {
@@ -1592,11 +1660,386 @@ fn render_speed_test_tool(ui: &mut Ui, ctx: &egui::Context, state: &mut ToolsVie
             ui,
             ctx,
             "speed_console",
-            280.0,
+            170.0,
             &state.speed_lines,
-            "Click 'Run Speed Test' to measure Download, Upload, and Responsiveness (RPM) via Apple's native networkQuality tool (~10-15s).",
+            "Click 'Run Speed Test' to measure Download, Upload, and Responsiveness (RPM) via Apple's native networkQuality tool (~10-15s). Completed runs are saved automatically to CSV.",
         );
     });
+
+    // Bottom Historical Comparison Card: two graphs comparing historical Download & Upload speeds
+    render_speed_history_card(ui, redact, state);
+}
+
+/// Renders the bottom CSV history card with two comparison graphs (Historical Download Speed
+/// and Historical Upload Speed) plus a compact recent-runs table.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `redact`: When `true`, masks `/Users/<name>/` in the displayed CSV file path.
+/// - `state`: Mutable [`ToolsViewState`] owning the loaded CSV speed test history.
+fn render_speed_history_card(ui: &mut Ui, redact: bool, state: &mut ToolsViewState) {
+    let dl_vals: Vec<f32> = state
+        .speed_history
+        .iter()
+        .map(|e| e.download_mbps as f32)
+        .collect();
+    let ul_vals: Vec<f32> = state
+        .speed_history
+        .iter()
+        .map(|e| e.upload_mbps as f32)
+        .collect();
+    let run_count = state.speed_history.len();
+
+    let (avg_dl, peak_dl) = summarize_series(&dl_vals);
+    let (avg_ul, peak_ul) = summarize_series(&ul_vals);
+
+    let dl_max_y = nice_speed_graph_ceiling(peak_dl);
+    let ul_max_y = nice_speed_graph_ceiling(peak_ul);
+
+    let raw_path = state.speed_history_path.display().to_string();
+    let display_path = if redact {
+        redact_user_path(&raw_path)
+    } else {
+        raw_path
+    };
+
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+
+        let mut reload_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Historical Speed Tests (CSV)")
+                    .size(14.5)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(6.0);
+            draw_pill(ui, ACCENT_VIOLET, "Runs", &run_count.to_string());
+            if run_count > 0 {
+                draw_pill(
+                    ui,
+                    ACCENT_CYAN,
+                    "Down Avg / Peak",
+                    &format!(
+                        "{} / {}",
+                        format_mbps(avg_dl as f64),
+                        format_mbps(peak_dl as f64)
+                    ),
+                );
+                draw_pill(
+                    ui,
+                    ACCENT_AMBER,
+                    "Up Avg / Peak",
+                    &format!(
+                        "{} / {}",
+                        format_mbps(avg_ul as f64),
+                        format_mbps(peak_ul as f64)
+                    ),
+                );
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Reload CSV").clicked() {
+                    reload_clicked = true;
+                }
+                ui.label(
+                    egui::RichText::new(&display_path)
+                        .size(10.5)
+                        .monospace()
+                        .color(TEXT_MUTED),
+                )
+                .on_hover_text("Persistent CSV file storing every completed speed test result");
+            });
+        });
+
+        if reload_clicked {
+            state.reload_speed_history();
+        }
+
+        if let Some(err) = &state.speed_history_error {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(err).size(11.0).color(ACCENT_RED));
+        }
+
+        ui.add_space(10.0);
+
+        // Two historical comparison graphs side-by-side on wide viewports, stacked on narrow ones.
+        let wide = ui.available_width() >= 820.0;
+        if wide {
+            let total_w = ui.available_width();
+            let col_w = ((total_w - 14.0) * 0.5).max(320.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, 195.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        render_historical_speed_plot(
+                            ui,
+                            "Historical Download Speed",
+                            &dl_vals,
+                            dl_max_y,
+                            ACCENT_CYAN,
+                            avg_dl,
+                            peak_dl,
+                        );
+                    },
+                );
+                ui.add_space(10.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, 195.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        render_historical_speed_plot(
+                            ui,
+                            "Historical Upload Speed",
+                            &ul_vals,
+                            ul_max_y,
+                            ACCENT_AMBER,
+                            avg_ul,
+                            peak_ul,
+                        );
+                    },
+                );
+            });
+        } else {
+            render_historical_speed_plot(
+                ui,
+                "Historical Download Speed",
+                &dl_vals,
+                dl_max_y,
+                ACCENT_CYAN,
+                avg_dl,
+                peak_dl,
+            );
+            ui.add_space(10.0);
+            render_historical_speed_plot(
+                ui,
+                "Historical Upload Speed",
+                &ul_vals,
+                ul_max_y,
+                ACCENT_AMBER,
+                avg_ul,
+                peak_ul,
+            );
+        }
+
+        // Compact recent-runs table below the two historical graphs (newest run first).
+        if !state.speed_history.is_empty() {
+            ui.add_space(10.0);
+            egui::Frame::NONE
+                .fill(WELL_BG)
+                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("speed_history_table_scroll")
+                        .max_height(130.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("speed_history_grid")
+                                .num_columns(7)
+                                .spacing(Vec2::new(16.0, 4.0))
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    for hdr in [
+                                        "Timestamp (UTC)",
+                                        "Download",
+                                        "Upload",
+                                        "RPM",
+                                        "Latency (Idle/Load)",
+                                        "Interface",
+                                        "Mode",
+                                    ] {
+                                        ui.label(
+                                            egui::RichText::new(hdr)
+                                                .size(10.5)
+                                                .strong()
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    }
+                                    ui.end_row();
+
+                                    for entry in state.speed_history.iter().rev() {
+                                        ui.label(
+                                            egui::RichText::new(&entry.timestamp_utc)
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format_mbps(entry.download_mbps))
+                                                .size(10.5)
+                                                .monospace()
+                                                .strong()
+                                                .color(ACCENT_CYAN),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format_mbps(entry.upload_mbps))
+                                                .size(10.5)
+                                                .monospace()
+                                                .strong()
+                                                .color(ACCENT_AMBER),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(
+                                                entry
+                                                    .responsiveness_rpm
+                                                    .map(|r| format!("{r} RPM"))
+                                                    .unwrap_or_else(|| "—".to_string()),
+                                            )
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(TEXT_PRIMARY),
+                                        );
+                                        let lat = match (entry.idle_latency_ms, entry.loaded_latency_ms) {
+                                            (Some(i), Some(l)) => format!("{i:.1} / {l:.1} ms"),
+                                            (Some(i), None) => format!("{i:.1} ms"),
+                                            (None, Some(l)) => format!("{l:.1} ms"),
+                                            (None, None) => "—".to_string(),
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(lat)
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(
+                                                entry.interface_name.as_deref().unwrap_or("—"),
+                                            )
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(TEXT_MUTED),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&entry.mode)
+                                                .size(10.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+        }
+    });
+}
+
+/// Renders one historical speed comparison area plot (either Download or Upload).
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `title`: Plot header label.
+/// - `values`: Chronological speed readings in Mbps.
+/// - `max_y`: Upper Y-axis scale ceiling in Mbps.
+/// - `color`: Primary stroke and area fill accent color.
+/// - `avg_mbps`: Mean speed across `values` in Mbps.
+/// - `peak_mbps`: Maximum speed across `values` in Mbps.
+fn render_historical_speed_plot(
+    ui: &mut Ui,
+    title: &str,
+    values: &[f32],
+    max_y: f32,
+    color: egui::Color32,
+    avg_mbps: f32,
+    peak_mbps: f32,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(title)
+                .size(12.0)
+                .strong()
+                .color(TEXT_SECONDARY),
+        );
+        if !values.is_empty() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "· Avg {}  Peak {}",
+                    format_mbps(avg_mbps as f64),
+                    format_mbps(peak_mbps as f64)
+                ))
+                .size(10.5)
+                .monospace()
+                .color(TEXT_MUTED),
+            );
+        }
+    });
+    ui.add_space(5.0);
+
+    let series = [GraphSeries {
+        name: title,
+        values,
+        color,
+        fill_alpha: 70,
+        stroke_width: 2.0,
+    }];
+
+    draw_time_series_graph(
+        ui,
+        155.0,
+        max_y,
+        |v| format_mbps(v as f64),
+        &series,
+    );
+}
+
+/// Computes `(mean, peak)` for a slice of speed readings in Mbps.
+///
+/// # Parameters
+/// - `values`: Chronological speed samples in Mbps.
+///
+/// # Returns
+/// Tuple `(average, maximum)`, or `(0.0, 0.0)` when `values` is empty.
+fn summarize_series(values: &[f32]) -> (f32, f32) {
+    if values.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sum = 0.0f32;
+    let mut peak = 0.0f32;
+    for &v in values {
+        sum += v;
+        if v > peak {
+            peak = v;
+        }
+    }
+    (sum / values.len() as f32, peak)
+}
+
+/// Rounds an observed peak speed (Mbps) up to a clean Y-axis ceiling.
+///
+/// # Parameters
+/// - `peak_mbps`: Maximum observed speed in Mbps.
+///
+/// # Returns
+/// Rounded upper Y-axis bound with at least a `50.0` Mbps floor and 20% headroom.
+fn nice_speed_graph_ceiling(peak_mbps: f32) -> f32 {
+    let target = (peak_mbps * 1.2).max(50.0);
+    if target >= 1000.0 {
+        (target / 500.0).ceil() * 500.0
+    } else if target >= 200.0 {
+        (target / 100.0).ceil() * 100.0
+    } else {
+        (target / 50.0).ceil() * 50.0
+    }
+}
+
+/// Replaces `/Users/<username>/` with `/Users/user/` when privacy redaction is active.
+///
+/// # Parameters
+/// - `path`: Raw filesystem path string.
+///
+/// # Returns
+/// Redacted path string with the local account name masked.
+fn redact_user_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/Users/") {
+        if let Some((_, tail)) = rest.split_once('/') {
+            return format!("/Users/user/{tail}");
+        }
+    }
+    path.to_string()
 }
 
 /// Renders a single rounded speed/responsiveness gauge card with a proportional progress bar.

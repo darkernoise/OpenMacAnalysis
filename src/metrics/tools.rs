@@ -26,13 +26,15 @@
 //! - **Network Speed Test** (`/usr/bin/networkQuality -v`) with Download/Upload
 //!   capacity (Mbps), Responsiveness (RPM), and latency parsing
 
-use std::io::{BufRead, BufReader};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Streaming event emitted from a background tool subprocess.
 #[derive(Clone, Debug)]
@@ -592,6 +594,283 @@ pub struct SpeedTestResult {
     pub interface_name: Option<String>,
 }
 
+/// CSV header written at the top of `speed_test_history.csv`.
+pub const SPEED_HISTORY_CSV_HEADER: &str = "timestamp_utc,download_mbps,upload_mbps,responsiveness_rpm,responsiveness_rating,idle_latency_ms,loaded_latency_ms,interface,mode";
+
+/// Single persisted record representing one completed network speed test run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpeedTestHistoryEntry {
+    /// ISO-8601 UTC timestamp when the test completed (e.g. `"2026-12-11T18:10:17Z"`).
+    pub timestamp_utc: String,
+    /// Measured download capacity in Mbps.
+    pub download_mbps: f64,
+    /// Measured upload capacity in Mbps.
+    pub upload_mbps: f64,
+    /// Measured responsiveness in Round-trips Per Minute (RPM), if reported.
+    pub responsiveness_rpm: Option<u64>,
+    /// Qualitative responsiveness rating (`High`, `Medium`, `Low`), if reported.
+    pub responsiveness_rating: Option<String>,
+    /// Idle latency in milliseconds, if reported.
+    pub idle_latency_ms: Option<f64>,
+    /// Loaded latency in milliseconds, if reported.
+    pub loaded_latency_ms: Option<f64>,
+    /// Network interface name used for the test (e.g. `"en0"`), if reported.
+    pub interface_name: Option<String>,
+    /// Execution mode (`"sequential"` or `"parallel"`).
+    pub mode: String,
+}
+
+impl SpeedTestHistoryEntry {
+    /// Constructs a timestamped [`SpeedTestHistoryEntry`] from a completed [`SpeedTestResult`].
+    ///
+    /// # Parameters
+    /// - `result`: Parsed speed test measurements from `/usr/bin/networkQuality -v`.
+    /// - `sequential`: Whether the test ran in sequential (`-s`) mode instead of parallel mode.
+    ///
+    /// # Returns
+    /// `Some(SpeedTestHistoryEntry)` when at least download or upload speed was measured, or
+    /// `None` if neither bandwidth metric was parsed.
+    pub fn from_result(result: &SpeedTestResult, sequential: bool) -> Option<Self> {
+        if result.download_mbps.is_none() && result.upload_mbps.is_none() {
+            return None;
+        }
+        Some(Self {
+            timestamp_utc: current_utc_iso8601(),
+            download_mbps: result.download_mbps.unwrap_or(0.0),
+            upload_mbps: result.upload_mbps.unwrap_or(0.0),
+            responsiveness_rpm: result.responsiveness_rpm,
+            responsiveness_rating: result.responsiveness_rating.clone(),
+            idle_latency_ms: result.idle_latency_ms,
+            loaded_latency_ms: result.loaded_latency_ms,
+            interface_name: result.interface_name.clone(),
+            mode: if sequential {
+                "sequential".to_string()
+            } else {
+                "parallel".to_string()
+            },
+        })
+    }
+
+    /// Serializes this entry into a single CSV row matching [`SPEED_HISTORY_CSV_HEADER`].
+    ///
+    /// # Returns
+    /// A comma-separated line without a trailing newline.
+    pub fn to_csv_line(&self) -> String {
+        let rpm = self
+            .responsiveness_rpm
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let rating = sanitize_csv_field(self.responsiveness_rating.as_deref().unwrap_or(""));
+        let idle = self
+            .idle_latency_ms
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_default();
+        let loaded = self
+            .loaded_latency_ms
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_default();
+        let iface = sanitize_csv_field(self.interface_name.as_deref().unwrap_or(""));
+        let mode = sanitize_csv_field(&self.mode);
+        let ts = sanitize_csv_field(&self.timestamp_utc);
+        format!(
+            "{ts},{:.2},{:.2},{rpm},{rating},{idle},{loaded},{iface},{mode}",
+            self.download_mbps, self.upload_mbps
+        )
+    }
+
+    /// Parses one CSV data row into a [`SpeedTestHistoryEntry`].
+    ///
+    /// # Parameters
+    /// - `line`: Raw line read from `speed_test_history.csv`.
+    ///
+    /// # Returns
+    /// `Some(SpeedTestHistoryEntry)` when the row contains valid timestamp and bandwidth fields,
+    /// or `None` for header/blank/malformed lines.
+    pub fn from_csv_line(line: &str) -> Option<Self> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("timestamp_utc,") {
+            return None;
+        }
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        if cols.len() < 3 {
+            return None;
+        }
+        let timestamp_utc = cols[0].trim().to_string();
+        let download_mbps = cols[1].trim().parse::<f64>().ok()?;
+        let upload_mbps = cols[2].trim().parse::<f64>().ok()?;
+        let responsiveness_rpm = cols
+            .get(3)
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let responsiveness_rating = cols
+            .get(4)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let idle_latency_ms = cols
+            .get(5)
+            .and_then(|s| s.trim().parse::<f64>().ok());
+        let loaded_latency_ms = cols
+            .get(6)
+            .and_then(|s| s.trim().parse::<f64>().ok());
+        let interface_name = cols
+            .get(7)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mode = cols
+            .get(8)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("parallel")
+            .to_string();
+
+        Some(Self {
+            timestamp_utc,
+            download_mbps,
+            upload_mbps,
+            responsiveness_rpm,
+            responsiveness_rating,
+            idle_latency_ms,
+            loaded_latency_ms,
+            interface_name,
+            mode,
+        })
+    }
+}
+
+/// Resolves the default macOS Application Support path for the speed test CSV history file.
+///
+/// # Returns
+/// `~/Library/Application Support/OpenMacAnalysis/speed_test_history.csv` when `HOME` is set,
+/// falling back to `./speed_test_history.csv`.
+pub fn default_speed_history_path() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("OpenMacAnalysis")
+                .join("speed_test_history.csv");
+        }
+    }
+    PathBuf::from("speed_test_history.csv")
+}
+
+/// Loads all historical speed test entries from the CSV file at `path`.
+///
+/// Returns an empty `Vec` if the file does not yet exist.
+///
+/// # Parameters
+/// - `path`: Filesystem path to `speed_test_history.csv`.
+///
+/// # Returns
+/// `Ok(Vec<SpeedTestHistoryEntry>)` in chronological file order, or `Err(String)` on I/O failure.
+pub fn load_speed_test_history(path: &Path) -> Result<Vec<SpeedTestHistoryEntry>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        if let Some(entry) = SpeedTestHistoryEntry::from_csv_line(line) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+/// Appends one [`SpeedTestHistoryEntry`] to the CSV file at `path`, creating parent directories
+/// and writing [`SPEED_HISTORY_CSV_HEADER`] if the file is new or empty.
+///
+/// # Parameters
+/// - `path`: Target CSV file path.
+/// - `entry`: Completed speed test record to append.
+///
+/// # Returns
+/// `Ok(())` on success, or `Err(String)` if directories cannot be created or the write fails.
+pub fn append_speed_test_history(
+    path: &Path,
+    entry: &SpeedTestHistoryEntry,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+    }
+
+    let needs_header = fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+
+    if needs_header {
+        writeln!(file, "{SPEED_HISTORY_CSV_HEADER}")
+            .map_err(|e| format!("Failed to write CSV header: {e}"))?;
+    }
+    writeln!(file, "{}", entry.to_csv_line())
+        .map_err(|e| format!("Failed to append CSV record: {e}"))?;
+    Ok(())
+}
+
+/// Strips commas and newlines from a scalar CSV field so single-line CSV rows stay well-formed.
+///
+/// # Parameters
+/// - `s`: Raw string slice to sanitize.
+///
+/// # Returns
+/// Clean field text safe for unquoted CSV serialization.
+fn sanitize_csv_field(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != ',' && c != '\n' && c != '\r')
+        .collect()
+}
+
+/// Formats the current wall-clock UTC time as an ISO-8601 string (`YYYY-MM-DDTHH:MM:SSZ`)
+/// using Howard Hinnant's civil-from-days algorithm without external date crates.
+///
+/// # Returns
+/// Current UTC timestamp formatted as `YYYY-MM-DDTHH:MM:SSZ`.
+fn current_utc_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_unix_secs_utc(secs)
+}
+
+/// Converts a Unix epoch timestamp in seconds to an ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
+///
+/// # Parameters
+/// - `unix_secs`: Whole seconds elapsed since `1970-01-01T00:00:00Z`.
+///
+/// # Returns
+/// Formatted UTC timestamp string.
+pub fn format_unix_secs_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Civil calendar conversion from days since 1970-01-01.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
 /// Parses output lines from `/usr/bin/networkQuality -v` into a [`SpeedTestResult`].
 ///
 /// # Parameters
@@ -732,5 +1011,51 @@ mod tests {
         assert_eq!(nq.responsiveness_rating.as_deref(), Some("High"));
         assert_eq!(nq.responsiveness_rpm, Some(2105));
         assert_eq!(nq.interface_name.as_deref(), Some("en0"));
+    }
+
+    /// Verifies UTC ISO-8601 formatting and CSV history append/load roundtripping.
+    #[test]
+    fn roundtrips_speed_test_csv_history() {
+        assert_eq!(format_unix_secs_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_secs_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "open_mac_analysis_speed_hist_{}.csv",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let e1 = SpeedTestHistoryEntry {
+            timestamp_utc: "2026-12-11T18:00:00Z".into(),
+            download_mbps: 512.5,
+            upload_mbps: 142.25,
+            responsiveness_rpm: Some(1850),
+            responsiveness_rating: Some("High".into()),
+            idle_latency_ms: Some(12.4),
+            loaded_latency_ms: Some(32.1),
+            interface_name: Some("en0".into()),
+            mode: "parallel".into(),
+        };
+        let e2 = SpeedTestHistoryEntry {
+            timestamp_utc: "2026-12-11T18:15:00Z".into(),
+            download_mbps: 620.0,
+            upload_mbps: 180.75,
+            responsiveness_rpm: Some(2100),
+            responsiveness_rating: Some("High".into()),
+            idle_latency_ms: Some(11.2),
+            loaded_latency_ms: Some(26.5),
+            interface_name: Some("en0".into()),
+            mode: "sequential".into(),
+        };
+
+        append_speed_test_history(&tmp, &e1).expect("append first speed test entry");
+        append_speed_test_history(&tmp, &e2).expect("append second speed test entry");
+
+        let loaded = load_speed_test_history(&tmp).expect("load persisted CSV history");
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0], e1);
+        assert_eq!(loaded[1], e2);
     }
 }
