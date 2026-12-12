@@ -17,8 +17,12 @@ Download the pre-built native Apple Silicon (`arm64`, macOS 13+) **`.dmg` instal
 ### Install Steps
 
 1. Open the **[GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases)** page and download **`OpenMacAnalysis-macOS-arm64.dmg`** (or **`OpenMacAnalysis-macOS-arm64.zip`**) under **Assets**.
-2. Open **`OpenMacAnalysis-macOS-arm64.dmg`** and drag **`OpenMacAnalysis.app`** into the **`Applications`** folder (or extract the `.zip` archive and move `OpenMacAnalysis.app` to `/Applications`).
-3. Launch **OpenMacAnalysis**. Because this open-source build is not notarized with an Apple Developer ID, on first launch **Control-click** `OpenMacAnalysis.app` → **Open** (or run `xattr -dr com.apple.quarantine /Applications/OpenMacAnalysis.app` in Terminal).
+2. Open **`OpenMacAnalysis-macOS-arm64.dmg`** and drag **`OpenMacAnalysis.app`** into the **`Applications`** folder (do not launch directly from inside the mounted disk image).
+3. Because this open-source build is ad-hoc signed rather than notarized with an Apple Developer ID, on first launch macOS Gatekeeper may block the downloaded app. Clear the download quarantine flag once in Terminal:
+   ```bash
+   xattr -cr /Applications/OpenMacAnalysis.app
+   ```
+   *(Or attempt to open it from `/Applications`, click **Done**, then open **System Settings → Privacy & Security** and click **Open Anyway**.)*
 
 ## Screenshots
 

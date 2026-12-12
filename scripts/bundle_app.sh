@@ -79,6 +79,11 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
 EOF
 
 rm -f "$ZIP_PATH"
+xattr -cr "$APP_DIR"
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.openmacanalysis.app" "$APP_DIR"
+codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
 
 rm -rf "$DMG_STAGE" "$DMG_PATH"
