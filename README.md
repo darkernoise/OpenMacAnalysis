@@ -8,48 +8,42 @@
 
 Native Apple Silicon (`arm64`) macOS system analysis and utility suite written in Rust with `eframe`/`egui` (`wgpu` Metal renderer) and direct macOS `Mach`, `sysctl`, `IOKit`, `CoreWLAN`, `libproc`, and BSD `getifaddrs` telemetry.
 
-## Download & Build from Source (macOS Apple Silicon)
+## Download & Installation (macOS Apple Silicon)
 
-> **Note:** Pre-built `.dmg` and `.zip` binaries are temporarily removed until Apple Developer ID notarization is enabled. Compiling locally takes ~20 seconds and produces a native Apple Silicon app that runs with zero macOS Gatekeeper warnings.
+**Signed & Apple-Notarized** native Apple Silicon (`arm64`, macOS 13+) installers — opens cleanly with macOS Gatekeeper (`source=Notarized Developer ID`):
 
-Download the official **source code archive** from the GitHub Releases page (or clone the repository):
+- **Download Latest Release**: [OpenMacAnalysis GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases)
+  - **`OpenMacAnalysis-macOS-arm64.dmg`** *(Recommended — drag-to-Applications installer, signed, notarized & stapled)*
+  - **`OpenMacAnalysis-macOS-arm64.zip`** *(Signed, notarized & stapled `.app` archive)*
+  - **`OpenMacAnalysis-v1.0.0-source.zip`** *(Clean source bundle for building locally)*
+  - **`SHA256SUMS.txt`** *(SHA-256 checksums for verifying downloads)*
 
-- **GitHub Releases**: [OpenMacAnalysis GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases) (`OpenMacAnalysis-v1.0.0-source.zip` + `SHA256SUMS.txt`)
+### Install Steps (Pre-Built Notarized Installer)
 
-### Prerequisites (macOS 13+, Apple Silicon)
-
-1. **Xcode Command Line Tools**:
-   ```bash
-   xcode-select --install
-   ```
-2. **Rust Toolchain** (`rustc` / `cargo`):
-   ```bash
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   source "$HOME/.cargo/env"
-   ```
-
-### Compile & Run from the Release Source Zip
-
-1. Download **`OpenMacAnalysis-v1.0.0-source.zip`** (and optionally **`SHA256SUMS.txt`**) from [GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases).
+1. Open the **[GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases)** page and download **`OpenMacAnalysis-macOS-arm64.dmg`** (or **`OpenMacAnalysis-macOS-arm64.zip`**) under **Assets**.
 2. *(Optional)* Verify the SHA-256 checksum in Terminal:
    ```bash
    cd ~/Downloads && shasum -a 256 -c --ignore-missing SHA256SUMS.txt
    ```
-3. Unzip and enter the source folder:
-   ```bash
-   unzip ~/Downloads/OpenMacAnalysis-v1.0.0-source.zip -d ~/Downloads
-   cd ~/Downloads/OpenMacAnalysis-1.0.0
-   ```
-4. **Option A — Compile & run directly from the command line:**
-   ```bash
-   cargo run --release
-   ```
-5. **Option B — Compile & install a native macOS `.app` bundle into `/Applications`:**
-   ```bash
-   ./scripts/bundle_app.sh
-   cp -R dist/OpenMacAnalysis.app /Applications/
-   open /Applications/OpenMacAnalysis.app
-   ```
+3. Open **`OpenMacAnalysis-macOS-arm64.dmg`** and drag **`OpenMacAnalysis.app`** into **`Applications`** (or extract the `.zip` and move `OpenMacAnalysis.app` to `/Applications`).
+4. Launch **OpenMacAnalysis** directly from `/Applications`.
+
+### Build & Run from Source (macOS Apple Silicon)
+
+Prefer compiling locally? Prerequisites: Xcode Command Line Tools (`xcode-select --install`) and Rust (`https://rustup.rs`).
+
+```bash
+unzip ~/Downloads/OpenMacAnalysis-v1.0.0-source.zip -d ~/Downloads
+cd ~/Downloads/OpenMacAnalysis-1.0.0
+
+# Option A — Compile & run directly:
+cargo run --release
+
+# Option B — Compile & install a local macOS .app bundle:
+./scripts/bundle_app.sh
+cp -R dist/OpenMacAnalysis.app /Applications/
+open /Applications/OpenMacAnalysis.app
+```
 
 ## Screenshots
 
