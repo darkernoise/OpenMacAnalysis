@@ -8,21 +8,48 @@
 
 Native Apple Silicon (`arm64`) macOS system analysis and utility suite written in Rust with `eframe`/`egui` (`wgpu` Metal renderer) and direct macOS `Mach`, `sysctl`, `IOKit`, `CoreWLAN`, `libproc`, and BSD `getifaddrs` telemetry.
 
-## Download & Installation (macOS Apple Silicon)
+## Download & Build from Source (macOS Apple Silicon)
 
-Download the pre-built native Apple Silicon (`arm64`, macOS 13+) **`.dmg` installer** or **`.zip` archive** from the GitHub Releases page:
+> **Note:** Pre-built `.dmg` and `.zip` binaries are temporarily removed until Apple Developer ID notarization is enabled. Compiling locally takes ~20 seconds and produces a native Apple Silicon app that runs with zero macOS Gatekeeper warnings.
 
-- **Download Latest Release**: [OpenMacAnalysis GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases)
+Download the official **source code archive** from the GitHub Releases page (or clone the repository):
 
-### Install Steps
+- **GitHub Releases**: [OpenMacAnalysis GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases) (`OpenMacAnalysis-v1.0.0-source.zip` + `SHA256SUMS.txt`)
 
-1. Open the **[GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases)** page and download **`OpenMacAnalysis-macOS-arm64.dmg`** (or **`OpenMacAnalysis-macOS-arm64.zip`**) under **Assets**.
-2. Open **`OpenMacAnalysis-macOS-arm64.dmg`** and drag **`OpenMacAnalysis.app`** into the **`Applications`** folder (do not launch directly from inside the mounted disk image).
-3. Because this open-source build is ad-hoc signed rather than notarized with an Apple Developer ID, on first launch macOS Gatekeeper may block the downloaded app. Clear the download quarantine flag once in Terminal:
+### Prerequisites (macOS 13+, Apple Silicon)
+
+1. **Xcode Command Line Tools**:
    ```bash
-   xattr -cr /Applications/OpenMacAnalysis.app
+   xcode-select --install
    ```
-   *(Or attempt to open it from `/Applications`, click **Done**, then open **System Settings → Privacy & Security** and click **Open Anyway**.)*
+2. **Rust Toolchain** (`rustc` / `cargo`):
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   source "$HOME/.cargo/env"
+   ```
+
+### Compile & Run from the Release Source Zip
+
+1. Download **`OpenMacAnalysis-v1.0.0-source.zip`** (and optionally **`SHA256SUMS.txt`**) from [GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases).
+2. *(Optional)* Verify the SHA-256 checksum in Terminal:
+   ```bash
+   cd ~/Downloads && shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+   ```
+3. Unzip and enter the source folder:
+   ```bash
+   unzip ~/Downloads/OpenMacAnalysis-v1.0.0-source.zip -d ~/Downloads
+   cd ~/Downloads/OpenMacAnalysis-1.0.0
+   ```
+4. **Option A — Compile & run directly from the command line:**
+   ```bash
+   cargo run --release
+   ```
+5. **Option B — Compile & install a native macOS `.app` bundle into `/Applications`:**
+   ```bash
+   ./scripts/bundle_app.sh
+   cp -R dist/OpenMacAnalysis.app /Applications/
+   open /Applications/OpenMacAnalysis.app
+   ```
 
 ## Screenshots
 
@@ -90,7 +117,7 @@ Download the pre-built native Apple Silicon (`arm64`, macOS 13+) **`.dmg` instal
 - `src/updater.rs` — Dedicated background OS thread checking GitHub Releases (`darkernoise/OpenMacAnalysis`) for newer semantic versions.
 - `src/metrics/` — Native macOS telemetry collectors (`cpu`, `gpu`, `memory`, `disk`, `sysinfo`, `network`, `processes`, `tools`, `redact`, and `iokit` FFI helpers).
 - `src/ui/` — Dashboard UI shell (`mod`), dark theme (`theme`), reusable charts & core tiles (`widgets`), System Information tab (`sysinfo_view`), Network tab (`network_view`), Processes tab (`processes_view`), Tools tab (`tools_view`), and About tab (`about_view`).
-- `dist/` — Pre-built native Apple Silicon bundle (`OpenMacAnalysis.app`), `.dmg` installer (`OpenMacAnalysis-macOS-arm64.dmg`), and `.zip` archive (`OpenMacAnalysis-macOS-arm64.zip`).
+- `dist/` — Local build output directory created by `./scripts/bundle_app.sh` (ignored by git).
 - `docs/screenshots/` — Redacted screenshots of all six application tabs.
 
 ## Build & Run
