@@ -35,6 +35,9 @@ Download the pre-built native Apple Silicon (`arm64`, macOS 13+) installation pa
 ### 5. Tools — Ping, DNS Query, Route Display, Whois & Native Speed Test
 ![Network Diagnostic Tools](docs/screenshots/05-tools.png)
 
+### 6. Tools — Native Speed Test & Historical CSV Download/Upload Comparison
+![Speed Test and Historical Comparison](docs/screenshots/06-speed-test.png)
+
 ## Features
 
 - **System Usage**

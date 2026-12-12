@@ -22,12 +22,12 @@ use std::path::PathBuf;
 
 use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use crate::metrics::network::format_mbps;
 use crate::metrics::tools::{
     DnsSummary, PingStats, RouteEntry, RunningToolJob, SpeedTestHistoryEntry, SpeedTestResult,
-    ToolEvent, WhoisHighlights, append_speed_test_history, default_speed_history_path,
-    load_speed_test_history, parse_dig_output, parse_network_quality_output,
-    parse_whois_highlights, query_routing_table, validate_host_input,
+    ToolEvent, WhoisHighlights, append_speed_test_history, current_local_datetime,
+    default_speed_history_path, format_mb_per_sec, format_mbytes_per_sec, load_speed_test_history,
+    parse_dig_output, parse_network_quality_output, parse_whois_highlights, query_routing_table,
+    validate_host_input,
 };
 
 use super::theme::{
@@ -459,6 +459,8 @@ impl ToolsViewState {
                         }
                         self.speed_result = parse_network_quality_output(&self.speed_lines);
                         if !cancelled {
+                            let now_local = current_local_datetime();
+                            self.speed_result.completed_at_local = Some(now_local);
                             if let Some(entry) = SpeedTestHistoryEntry::from_result(
                                 &self.speed_result,
                                 self.speed_sequential,
@@ -570,6 +572,87 @@ impl ToolsViewState {
             "10 packets transmitted, 10 packets received, 0.0% packet loss".to_string(),
         );
         self.refresh_routes(redact);
+
+        // Populate in-memory sample speed test history for documentation screenshots
+        // without touching the user's real CSV file on disk.
+        self.speed_history_loaded = true;
+        self.speed_history_error = None;
+        let now_local = current_local_datetime();
+        self.speed_result = SpeedTestResult {
+            download_mbps: Some(412.6),
+            upload_mbps: Some(194.2),
+            responsiveness_rating: Some("High".to_string()),
+            responsiveness_rpm: Some(1980),
+            loaded_latency_ms: Some(30.3),
+            idle_latency_ms: Some(13.8),
+            interface_name: Some("en0".to_string()),
+            completed_at_local: Some(now_local),
+        };
+        self.speed_lines = vec![
+            "==== SUMMARY ====".to_string(),
+            "Uplink capacity: 194.200 Mbps".to_string(),
+            "Downlink capacity: 412.600 Mbps".to_string(),
+            "Responsiveness: High (30.300 milliseconds | 1980 RPM)".to_string(),
+            "Idle Latency: 13.800 milliseconds | 4347 RPM".to_string(),
+            "Interface: en0".to_string(),
+        ];
+        self.speed_history = vec![
+            SpeedTestHistoryEntry {
+                timestamp_utc: "2026-12-11T15:10:00Z".into(),
+                download_mbps: 528.4,
+                upload_mbps: 176.2,
+                responsiveness_rpm: Some(1840),
+                responsiveness_rating: Some("High".into()),
+                idle_latency_ms: Some(14.5),
+                loaded_latency_ms: Some(32.6),
+                interface_name: Some("en0".into()),
+                mode: "parallel".into(),
+            },
+            SpeedTestHistoryEntry {
+                timestamp_utc: "2026-12-11T16:25:00Z".into(),
+                download_mbps: 486.1,
+                upload_mbps: 248.5,
+                responsiveness_rpm: Some(1920),
+                responsiveness_rating: Some("High".into()),
+                idle_latency_ms: Some(13.9),
+                loaded_latency_ms: Some(31.2),
+                interface_name: Some("en0".into()),
+                mode: "parallel".into(),
+            },
+            SpeedTestHistoryEntry {
+                timestamp_utc: "2026-12-11T17:40:00Z".into(),
+                download_mbps: 362.8,
+                upload_mbps: 215.0,
+                responsiveness_rpm: Some(1610),
+                responsiveness_rating: Some("High".into()),
+                idle_latency_ms: Some(15.2),
+                loaded_latency_ms: Some(37.3),
+                interface_name: Some("en0".into()),
+                mode: "parallel".into(),
+            },
+            SpeedTestHistoryEntry {
+                timestamp_utc: "2026-12-11T19:05:00Z".into(),
+                download_mbps: 448.9,
+                upload_mbps: 264.3,
+                responsiveness_rpm: Some(2040),
+                responsiveness_rating: Some("High".into()),
+                idle_latency_ms: Some(13.4),
+                loaded_latency_ms: Some(29.4),
+                interface_name: Some("en0".into()),
+                mode: "parallel".into(),
+            },
+            SpeedTestHistoryEntry {
+                timestamp_utc: "2026-12-11T20:30:00Z".into(),
+                download_mbps: 412.6,
+                upload_mbps: 194.2,
+                responsiveness_rpm: Some(1980),
+                responsiveness_rating: Some("High".into()),
+                idle_latency_ms: Some(13.8),
+                loaded_latency_ms: Some(30.3),
+                interface_name: Some("en0".into()),
+                mode: "parallel".into(),
+            },
+        ];
     }
 }
 
@@ -1561,6 +1644,29 @@ fn render_speed_test_tool(
                     Err(e) => state.speed_error = Some(format!("Interface: {e}")),
                 }
             }
+
+            // Show current local date/time (or exact local timestamp of the latest completed run).
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let date_label = state
+                    .speed_result
+                    .completed_at_local
+                    .clone()
+                    .or_else(|| {
+                        state
+                            .speed_history
+                            .last()
+                            .map(|e| e.display_local_timestamp())
+                    })
+                    .unwrap_or_else(current_local_datetime);
+                let pill_name = if state.speed_result.completed_at_local.is_some()
+                    || !state.speed_history.is_empty()
+                {
+                    "Last Run"
+                } else {
+                    "Date"
+                };
+                draw_pill(ui, ACCENT_EMERALD, pill_name, &date_label);
+            });
         });
 
         if let Some(err) = &state.speed_error {
@@ -1570,38 +1676,51 @@ fn render_speed_test_tool(
 
         ui.add_space(12.0);
 
-        // 4 Visual Speed & Responsiveness Gauge Cards
+        // 4 Visual Speed & Responsiveness Gauge Cards (displaying speeds in Mb/sec + MB/s)
         let res = &state.speed_result;
         ui.columns(4, |cols| {
             let dl = res.download_mbps.unwrap_or(0.0);
+            let dl_sub = if res.download_mbps.is_some() {
+                match res.interface_name.as_deref() {
+                    Some(iface) => format!("{} · Interface: {iface}", format_mbytes_per_sec(dl)),
+                    None => format!("{} · Downlink capacity", format_mbytes_per_sec(dl)),
+                }
+            } else {
+                res.interface_name
+                    .as_deref()
+                    .map(|i| format!("Interface: {i}"))
+                    .unwrap_or_else(|| "Downlink capacity".to_string())
+            };
             render_speed_gauge_card(
                 &mut cols[0],
                 "Download",
                 if res.download_mbps.is_some() {
-                    format!("{dl:.1} Mbps")
+                    format_mb_per_sec(dl)
                 } else {
                     "—".to_string()
                 },
                 (dl as f32 / 1000.0).clamp(0.0, 1.0),
                 ACCENT_CYAN,
-                res.interface_name
-                    .as_deref()
-                    .map(|i| format!("Interface: {i}"))
-                    .unwrap_or_else(|| "Downlink capacity".to_string()),
+                dl_sub,
             );
 
             let ul = res.upload_mbps.unwrap_or(0.0);
+            let ul_sub = if res.upload_mbps.is_some() {
+                format!("{} · Uplink capacity", format_mbytes_per_sec(ul))
+            } else {
+                "Uplink capacity".to_string()
+            };
             render_speed_gauge_card(
                 &mut cols[1],
                 "Upload",
                 if res.upload_mbps.is_some() {
-                    format!("{ul:.1} Mbps")
+                    format_mb_per_sec(ul)
                 } else {
                     "—".to_string()
                 },
                 (ul as f32 / 1000.0).clamp(0.0, 1.0),
                 ACCENT_AMBER,
-                "Uplink capacity".to_string(),
+                ul_sub,
             );
 
             let rpm = res.responsiveness_rpm.unwrap_or(0);
@@ -1723,8 +1842,8 @@ fn render_speed_history_card(ui: &mut Ui, redact: bool, state: &mut ToolsViewSta
                     "Down Avg / Peak",
                     &format!(
                         "{} / {}",
-                        format_mbps(avg_dl as f64),
-                        format_mbps(peak_dl as f64)
+                        format_mb_per_sec(avg_dl as f64),
+                        format_mb_per_sec(peak_dl as f64)
                     ),
                 );
                 draw_pill(
@@ -1733,8 +1852,8 @@ fn render_speed_history_card(ui: &mut Ui, redact: bool, state: &mut ToolsViewSta
                     "Up Avg / Peak",
                     &format!(
                         "{} / {}",
-                        format_mbps(avg_ul as f64),
-                        format_mbps(peak_ul as f64)
+                        format_mb_per_sec(avg_ul as f64),
+                        format_mb_per_sec(peak_ul as f64)
                     ),
                 );
             }
@@ -1743,15 +1862,18 @@ fn render_speed_history_card(ui: &mut Ui, redact: bool, state: &mut ToolsViewSta
                 if ui.small_button("Reload CSV").clicked() {
                     reload_clicked = true;
                 }
-                ui.label(
-                    egui::RichText::new(&display_path)
-                        .size(10.5)
-                        .monospace()
-                        .color(TEXT_MUTED),
-                )
-                .on_hover_text("Persistent CSV file storing every completed speed test result");
             });
         });
+
+        // Show CSV path on its own clean muted caption line so it never collides with summary pills.
+        ui.add_space(3.0);
+        ui.label(
+            egui::RichText::new(format!("CSV: {display_path}"))
+                .size(10.5)
+                .monospace()
+                .color(TEXT_MUTED),
+        )
+        .on_hover_text("Persistent CSV file storing every completed speed test result");
 
         if reload_clicked {
             state.reload_speed_history();
@@ -1845,7 +1967,7 @@ fn render_speed_history_card(ui: &mut Ui, redact: bool, state: &mut ToolsViewSta
                                 .striped(true)
                                 .show(ui, |ui| {
                                     for hdr in [
-                                        "Timestamp (UTC)",
+                                        "Date / Time (Local)",
                                         "Download",
                                         "Upload",
                                         "RPM",
@@ -1864,20 +1986,20 @@ fn render_speed_history_card(ui: &mut Ui, redact: bool, state: &mut ToolsViewSta
 
                                     for entry in state.speed_history.iter().rev() {
                                         ui.label(
-                                            egui::RichText::new(&entry.timestamp_utc)
+                                            egui::RichText::new(entry.display_local_timestamp())
                                                 .size(10.5)
                                                 .monospace()
                                                 .color(TEXT_SECONDARY),
                                         );
                                         ui.label(
-                                            egui::RichText::new(format_mbps(entry.download_mbps))
+                                            egui::RichText::new(format_mb_per_sec(entry.download_mbps))
                                                 .size(10.5)
                                                 .monospace()
                                                 .strong()
                                                 .color(ACCENT_CYAN),
                                         );
                                         ui.label(
-                                            egui::RichText::new(format_mbps(entry.upload_mbps))
+                                            egui::RichText::new(format_mb_per_sec(entry.upload_mbps))
                                                 .size(10.5)
                                                 .monospace()
                                                 .strong()
@@ -1958,8 +2080,8 @@ fn render_historical_speed_plot(
             ui.label(
                 egui::RichText::new(format!(
                     "· Avg {}  Peak {}",
-                    format_mbps(avg_mbps as f64),
-                    format_mbps(peak_mbps as f64)
+                    format_mb_per_sec(avg_mbps as f64),
+                    format_mb_per_sec(peak_mbps as f64)
                 ))
                 .size(10.5)
                 .monospace()
@@ -1981,7 +2103,7 @@ fn render_historical_speed_plot(
         ui,
         155.0,
         max_y,
-        |v| format_mbps(v as f64),
+        |v| format!("{v:.0} Mb/sec"),
         &series,
     );
 }

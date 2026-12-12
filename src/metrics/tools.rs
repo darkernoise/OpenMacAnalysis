@@ -592,6 +592,8 @@ pub struct SpeedTestResult {
     pub idle_latency_ms: Option<f64>,
     /// Network interface used for the speed test (e.g. `"en0"`).
     pub interface_name: Option<String>,
+    /// Local date and time string recorded when the speed test completed.
+    pub completed_at_local: Option<String>,
 }
 
 /// CSV header written at the top of `speed_test_history.csv`.
@@ -736,6 +738,22 @@ impl SpeedTestHistoryEntry {
             mode,
         })
     }
+
+    /// Formats this entry's timestamp in the host's local timezone (`YYYY-MM-DD HH:MM:SS`).
+    ///
+    /// Converts stored ISO-8601 UTC timestamps (`YYYY-MM-DDTHH:MM:SSZ`) into local wall-clock
+    /// time using `localtime_r`, falling back to the raw stored string if already local or
+    /// non-standard.
+    ///
+    /// # Returns
+    /// Human-readable local date and time string matching the Mac's current timezone.
+    pub fn display_local_timestamp(&self) -> String {
+        if let Some(secs) = parse_utc_iso8601_to_unix(&self.timestamp_utc) {
+            format_unix_secs_local(secs)
+        } else {
+            self.timestamp_utc.clone()
+        }
+    }
 }
 
 /// Resolves the default macOS Application Support path for the speed test CSV history file.
@@ -840,6 +858,110 @@ fn current_utc_iso8601() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format_unix_secs_utc(secs)
+}
+
+/// Formats the current wall-clock local date and time as `YYYY-MM-DD HH:MM:SS`
+/// using the Mac's active system timezone (`localtime_r`).
+///
+/// # Returns
+/// Current local date and time string (e.g. `"2026-12-11 19:53:19"`).
+pub fn current_local_datetime() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_unix_secs_local(secs)
+}
+
+/// Converts a Unix epoch timestamp in seconds to a local date and time string
+/// (`YYYY-MM-DD HH:MM:SS`) via POSIX `libc::localtime_r`.
+///
+/// # Parameters
+/// - `unix_secs`: Whole seconds elapsed since `1970-01-01T00:00:00Z`.
+///
+/// # Returns
+/// Formatted local date and time string, falling back to UTC if `localtime_r` fails.
+pub fn format_unix_secs_local(unix_secs: u64) -> String {
+    let t = unix_secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::localtime_r(&t, &mut tm) };
+    if res.is_null() {
+        return format_unix_secs_utc(unix_secs);
+    }
+    let year = tm.tm_year + 1900;
+    let mon = tm.tm_mon + 1;
+    let day = tm.tm_mday;
+    let hour = tm.tm_hour;
+    let min = tm.tm_min;
+    let sec = tm.tm_sec;
+    format!("{year:04}-{mon:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+}
+
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) back to Unix epoch seconds.
+///
+/// # Parameters
+/// - `ts`: Timestamp string in `YYYY-MM-DDTHH:MM:SSZ` format.
+///
+/// # Returns
+/// `Some(unix_secs)` on valid UTC ISO-8601 input, or `None` otherwise.
+pub fn parse_utc_iso8601_to_unix(ts: &str) -> Option<u64> {
+    let s = ts.trim().strip_suffix('Z')?;
+    let (date_part, time_part) = s.split_once('T')?;
+    let mut d = date_part.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+
+    let mut t = time_part.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let min: u64 = t.next()?.parse().ok()?;
+    let sec: u64 = t.next()?.parse().ok()?;
+
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+
+    // Howard Hinnant's days-from-civil inverse algorithm (days since 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+/// Formats a speed value in Megabits per second using explicit `Mb/sec` units.
+///
+/// # Parameters
+/// - `mbps`: Bandwidth rate in Megabits per second.
+///
+/// # Returns
+/// Formatted string such as `"401.7 Mb/sec"`, `"269.1 Mb/sec"`, or `"0 Mb/sec"`.
+pub fn format_mb_per_sec(mbps: f64) -> String {
+    if mbps >= 100.0 {
+        format!("{mbps:.1} Mb/sec")
+    } else if mbps >= 0.1 {
+        format!("{mbps:.1} Mb/sec")
+    } else {
+        "0 Mb/sec".to_string()
+    }
+}
+
+/// Formats a speed value in Megabits per second as equivalent Megabytes per second (`MB/s`).
+///
+/// # Parameters
+/// - `mbps`: Bandwidth rate in Megabits per second.
+///
+/// # Returns
+/// Formatted string such as `"50.2 MB/s"`.
+pub fn format_mbytes_per_sec(mbps: f64) -> String {
+    let mbytes = (mbps / 8.0).max(0.0);
+    format!("{mbytes:.1} MB/s")
 }
 
 /// Converts a Unix epoch timestamp in seconds to an ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -1013,11 +1135,17 @@ mod tests {
         assert_eq!(nq.interface_name.as_deref(), Some("en0"));
     }
 
-    /// Verifies UTC ISO-8601 formatting and CSV history append/load roundtripping.
+    /// Verifies UTC ISO-8601 formatting, roundtrip parsing, `Mb/sec` formatting, and CSV persistence.
     #[test]
     fn roundtrips_speed_test_csv_history() {
         assert_eq!(format_unix_secs_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_secs_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(
+            parse_utc_iso8601_to_unix("2023-11-14T22:13:20Z"),
+            Some(1_700_000_000)
+        );
+        assert_eq!(format_mb_per_sec(401.72), "401.7 Mb/sec");
+        assert_eq!(format_mbytes_per_sec(400.0), "50.0 MB/s");
 
         let tmp = std::env::temp_dir().join(format!(
             "open_mac_analysis_speed_hist_{}.csv",

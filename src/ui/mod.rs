@@ -50,7 +50,7 @@ use crate::metrics::{
 use network_view::{NetworkViewState, render_network_tab};
 use processes_view::{ProcessesViewState, render_processes_tab};
 use sysinfo_view::{SysInfoViewState, render_sysinfo_tab};
-use tools_view::{ToolsViewState, render_tools_tab};
+use tools_view::{ActiveTool, ToolsViewState, render_tools_tab};
 use theme::{
     ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_ORANGE, ACCENT_RED,
     ACCENT_VIOLET, CARD_BORDER, HEADER_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
@@ -266,6 +266,7 @@ impl OpenMacApp {
                     (ToolSection::Network, "03-network.png"),
                     (ToolSection::Processes, "04-processes.png"),
                     (ToolSection::Tools, "05-tools.png"),
+                    (ToolSection::Tools, "06-speed-test.png"),
                 ],
                 current_idx: 0,
                 settle_frames: 6,
@@ -1148,8 +1149,13 @@ impl OpenMacApp {
         }
 
         // Phase 3: Activate the target tab, count down settle frames, then dispatch Screenshot.
-        if let Some(&(section, _)) = queue.steps.get(queue.current_idx) {
+        if let Some(&(section, filename)) = queue.steps.get(queue.current_idx) {
             self.active_section = section;
+            if filename == "05-tools.png" {
+                self.tools_state.active_tool = ActiveTool::Ping;
+            } else if filename == "06-speed-test.png" {
+                self.tools_state.active_tool = ActiveTool::SpeedTest;
+            }
             if !queue.awaiting_event {
                 if queue.settle_frames > 0 {
                     queue.settle_frames -= 1;
