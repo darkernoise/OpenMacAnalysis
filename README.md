@@ -8,6 +8,35 @@
 
 Native Apple Silicon (`arm64`) macOS system analysis and utility suite written in Rust with `eframe`/`egui` (`wgpu` Metal renderer) and direct macOS `Mach`, `sysctl`, `IOKit`, `CoreWLAN`, `libproc`, and BSD `getifaddrs` telemetry.
 
+## About OpenMacAnalysis
+
+OpenMacAnalysis is a volunteer-supported community project that brings powerful diagnostic tools to the Mac. It has no accounts, ads, analytics, or usage tracking, and it does not harvest your personal information. The app goes online only for the Speed Test, the network tools you run, and a version check on GitHub. What it reads about your Mac stays on your Mac, for you to view and own.
+
+### Technical Connections Summary
+
+| Feature | What it connects to |
+| --- | --- |
+| **System Readings** | Read on this Mac through macOS APIs (Mach, `sysctl`, IOKit, CoreWLAN, `libproc`, `getifaddrs`); no internet connection needed |
+| **Speed Test** | Tests against Apple (`mensura.cdn-apple.com`) or a nearby server you select. Opening the Speed Test contacts Apple and gets the server list from `www.speedtest.net` |
+| **Network Tools** | Ping, DNS, Traceroute, and Whois go online only when you run them, to look up or reach the target shown |
+| **Version Check** | Asks `api.github.com` for the latest release each time the app opens, and when you click **Check Updates** |
+
+### Your Privacy in Detail
+
+- **What it reads:** Processes, hardware identifiers, and network details such as IP addresses and Wi-Fi names, only to display them to you.
+- **What it saves:** Speed Test history only: time, results, network interface, and server. Other readings are kept in memory and cleared when you quit.
+- **Where it is saved:** `~/Library/Application Support/OpenMacAnalysis/speed_test_history.csv`. You can open, copy, or delete this file at any time.
+- **What others see:** Any server you connect to can see your IP address. GitHub and speedtest.net also receive the app name and version.
+- **Outside services:** Apple, GitHub, speedtest.net, and test server operators handle those requests under their own privacy policies.
+
+### Privileged Diagnostics & App Store Sandboxing
+
+OpenMacAnalysis is privileged in the sense that it shows process and hardware details that apps in Apple's App Store sandbox cannot. For that reason, it is distributed directly rather than through the Mac App Store. It runs under your normal user account, not as root. The sandbox limits:
+
+- **System Process Tree:** Inspecting system-wide processes, parent-child dependencies, memory footprints, threads, file descriptors, and disk I/O.
+- **Hardware & USB Trees:** Traversing the full IOKit device hierarchies and reading Metal `IOAccelerator` counters.
+- **Native Network Tools:** Running built-in macOS diagnostics such as `ping`, `traceroute`, `dig`, `netstat`, and `networkQuality`.
+
 ## Download & Installation (macOS Apple Silicon)
 
 **Signed & Apple-Notarized** native Apple Silicon (`arm64`, macOS 13+) installers — opens cleanly with macOS Gatekeeper (`source=Notarized Developer ID`):
