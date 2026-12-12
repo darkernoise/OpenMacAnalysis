@@ -194,7 +194,10 @@ pub fn render_about_tab(
     // 2. Futuristic ECG telemetry heartbeat & circuit-trace divider.
     draw_ecg_telemetry_divider(ui, 34.0);
 
-    // 3. Framed open-source License card with Apache 2.0 summary and full scrollable text.
+    // 3. Community mission, zero-telemetry privacy commitment, technical connections & privilege notice.
+    render_description_and_privacy_card(ui);
+
+    // 4. Framed open-source License card with Apache 2.0 summary and full scrollable text.
     render_license_card(ui, ctx, state);
 
     check_updates_clicked
@@ -940,6 +943,366 @@ fn draw_ecg_telemetry_divider(ui: &mut Ui, height: f32) {
         painter.circle_filled(mid_pad, 3.0, WELL_BG);
         painter.circle_stroke(mid_pad, 3.0, Stroke::new(1.3_f32, ACCENT_CYAN));
     }
+}
+
+/// Paints a sleek vector hexagonal diagnostic/privacy emblem for the About description card.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `size`: Square emblem extent in logical points.
+/// - `color`: Accent stroke and core highlight color.
+fn draw_privacy_core_emblem(ui: &mut Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+    let r = size * 0.42;
+
+    // Regular hexagon outline representing a sealed local diagnostic core.
+    let mut hex = Vec::with_capacity(6);
+    for k in 0..6 {
+        let angle = (k as f32) * std::f32::consts::FRAC_PI_3 - std::f32::consts::FRAC_PI_2;
+        hex.push(Pos2::new(c.x + r * angle.cos(), c.y + r * angle.sin()));
+    }
+    p.add(egui::Shape::convex_polygon(
+        hex,
+        with_alpha(color, 30),
+        Stroke::new(1.5_f32, color),
+    ));
+
+    // Inner glowing node + vertical telemetry line.
+    p.circle_filled(c, 3.0, color);
+    p.circle_stroke(c, 5.5, Stroke::new(1.1_f32, with_alpha(color, 130)));
+}
+
+/// Renders the Community Mission, Privacy Guarantee, Technical Connections Summary,
+/// and Privileged Diagnostics explanation card directly above the License section.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region inside the About scroll viewport.
+fn render_description_and_privacy_card(ui: &mut Ui) {
+    let inner = egui::Frame::NONE
+        .fill(CARD_BG)
+        .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_CYAN, 72)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            // Card header with futuristic hexagonal core emblem and trust badges.
+            ui.horizontal_wrapped(|ui| {
+                draw_privacy_core_emblem(ui, 24.0, ACCENT_CYAN);
+                ui.label(
+                    egui::RichText::new("About OpenMacAnalysis")
+                        .size(16.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                draw_compact_tag(ui, "Volunteer Community Project", ACCENT_CYAN);
+                draw_compact_tag(ui, "Zero Telemetry", ACCENT_EMERALD);
+                draw_compact_tag(ui, "100% Local Data Ownership", ACCENT_BLUE);
+                draw_compact_tag(ui, "Privileged Diagnostics", ACCENT_VIOLET);
+            });
+
+            ui.add_space(8.0);
+
+            // Community mission and privacy statement.
+            ui.label(
+                egui::RichText::new(
+                    "OpenMacAnalysis is a volunteer-supported community project that brings \
+                     powerful diagnostic tools to the Mac. It has no accounts, ads, analytics, \
+                     or usage tracking, and it does not harvest your personal information. \
+                     The app goes online only for the Speed Test, the network tools you run, \
+                     and a version check on GitHub. What it reads about your Mac stays on your \
+                     Mac, for you to view and own.",
+                )
+                .size(12.0)
+                .color(TEXT_SECONDARY),
+            );
+
+            ui.add_space(10.0);
+
+            // Responsive 2-column technical breakdown: Network Connections + Privileged Access.
+            let wide = ui.available_width() >= 820.0;
+            if wide {
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        render_technical_connections_panel(ui);
+                        ui.add_space(10.0);
+                        render_privacy_details_panel(ui);
+                    });
+                    cols[1].vertical(|ui| {
+                        render_privileged_diagnostics_panel(ui);
+                    });
+                });
+            } else {
+                render_technical_connections_panel(ui);
+                ui.add_space(10.0);
+                render_privacy_details_panel(ui);
+                ui.add_space(10.0);
+                render_privileged_diagnostics_panel(ui);
+            }
+        });
+
+    // Frame the description card with matching space-age cyan/violet HUD corners.
+    let painter = ui.painter();
+    paint_circuit_corner_accents(painter, inner.response.rect, ACCENT_CYAN, ACCENT_VIOLET);
+    paint_hud_corners(painter, inner.response.rect, ACCENT_CYAN, ACCENT_VIOLET);
+}
+
+/// Renders the recessed Technical Connections Summary sub-panel detailing every local
+/// interface and optional outbound endpoint used by OpenMacAnalysis.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region inside the description card.
+fn render_technical_connections_panel(ui: &mut Ui) {
+    let panel = egui::Frame::NONE
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_CYAN, 85)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(13, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            ui.horizontal(|ui| {
+                draw_status_dot(ui, ACCENT_CYAN);
+                ui.label(
+                    egui::RichText::new("Technical Connections Summary")
+                        .size(12.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+            });
+
+            ui.add_space(6.0);
+
+            egui::Grid::new("about_tech_connections_grid")
+                .num_columns(2)
+                .spacing(Vec2::new(12.0, 5.0))
+                .show(ui, |ui| {
+                    tech_connection_row(
+                        ui,
+                        "System Readings",
+                        "Read on this Mac through macOS APIs (Mach, sysctl, IOKit, CoreWLAN, libproc, getifaddrs); no internet connection needed",
+                        ACCENT_EMERALD,
+                    );
+                    tech_connection_row(
+                        ui,
+                        "Speed Test",
+                        "Tests against Apple (mensura.cdn-apple.com) or a nearby server you select. Opening the Speed Test contacts Apple and gets the server list from www.speedtest.net",
+                        ACCENT_CYAN,
+                    );
+                    tech_connection_row(
+                        ui,
+                        "Network Tools",
+                        "Ping, DNS, Traceroute, and Whois go online only when you run them, to look up or reach the target shown",
+                        ACCENT_BLUE,
+                    );
+                    tech_connection_row(
+                        ui,
+                        "Version Check",
+                        "Asks api.github.com for the latest release each time the app opens, and when you click Check Updates",
+                        TEXT_SECONDARY,
+                    );
+                });
+        });
+
+    let bar = Rect::from_min_max(
+        Pos2::new(panel.response.rect.left() + 1.0, panel.response.rect.top() + 8.0),
+        Pos2::new(panel.response.rect.left() + 3.5, panel.response.rect.bottom() - 8.0),
+    );
+    ui.painter()
+        .rect_filled(bar, CornerRadius::same(2), ACCENT_CYAN);
+}
+
+/// Renders the recessed privacy sub-panel explaining what the app reads, what it saves
+/// and where, and what outside servers can see.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region inside the description card.
+fn render_privacy_details_panel(ui: &mut Ui) {
+    let panel = egui::Frame::NONE
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_EMERALD, 85)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(13, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            ui.horizontal(|ui| {
+                draw_status_dot(ui, ACCENT_EMERALD);
+                ui.label(
+                    egui::RichText::new("Your Privacy in Detail")
+                        .size(12.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+            });
+
+            ui.add_space(6.0);
+
+            egui::Grid::new("about_privacy_details_grid")
+                .num_columns(2)
+                .spacing(Vec2::new(12.0, 5.0))
+                .show(ui, |ui| {
+                    tech_connection_row(
+                        ui,
+                        "What It Reads",
+                        "Processes, hardware identifiers, and network details such as IP addresses and Wi-Fi names, only to display them to you",
+                        ACCENT_EMERALD,
+                    );
+                    tech_connection_row(
+                        ui,
+                        "What It Saves",
+                        "Speed Test history only: time, results, network interface, and server. Other readings are kept in memory and cleared when you quit",
+                        ACCENT_CYAN,
+                    );
+                    tech_connection_row(
+                        ui,
+                        "Where It Is Saved",
+                        "~/Library/Application Support/OpenMacAnalysis/speed_test_history.csv. You can open, copy, or delete this file at any time",
+                        ACCENT_BLUE,
+                    );
+                    tech_connection_row(
+                        ui,
+                        "What Others See",
+                        "Any server you connect to can see your IP address. GitHub and speedtest.net also receive the app name and version",
+                        ACCENT_VIOLET,
+                    );
+                    tech_connection_row(
+                        ui,
+                        "Outside Services",
+                        "Apple, GitHub, speedtest.net, and test server operators handle those requests under their own privacy policies",
+                        TEXT_SECONDARY,
+                    );
+                });
+        });
+
+    let bar = Rect::from_min_max(
+        Pos2::new(panel.response.rect.left() + 1.0, panel.response.rect.top() + 8.0),
+        Pos2::new(panel.response.rect.left() + 3.5, panel.response.rect.bottom() - 8.0),
+    );
+    ui.painter()
+        .rect_filled(bar, CornerRadius::same(2), ACCENT_EMERALD);
+}
+
+/// Renders one key/description row inside the Technical Connections Summary grid.
+///
+/// # Parameters
+/// - `ui`: Target `egui` grid layout region.
+/// - `label`: Left-column subsystem name.
+/// - `detail`: Right-column wrapped explanation text.
+/// - `label_color`: Accent foreground color for `label`.
+fn tech_connection_row(ui: &mut Ui, label: &str, detail: &str, label_color: Color32) {
+    ui.label(
+        egui::RichText::new(label)
+            .size(11.0)
+            .strong()
+            .color(label_color),
+    );
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(detail)
+                .size(11.0)
+                .color(TEXT_SECONDARY),
+        )
+        .wrap(),
+    );
+    ui.end_row();
+}
+
+/// Renders the recessed Privileged Diagnostics & App Store Sandboxing sub-panel explaining
+/// why OpenMacAnalysis is distributed directly as an Apple-notarized open-source application.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region inside the description card.
+fn render_privileged_diagnostics_panel(ui: &mut Ui) {
+    let panel = egui::Frame::NONE
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_VIOLET, 85)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(13, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            ui.horizontal(|ui| {
+                draw_status_dot(ui, ACCENT_VIOLET);
+                ui.label(
+                    egui::RichText::new("Privileged Diagnostics & App Store Sandboxing")
+                        .size(12.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+            });
+
+            ui.add_space(6.0);
+
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "OpenMacAnalysis is privileged in the sense that it shows process and \
+                         hardware details that apps in Apple's App Store sandbox cannot. For that \
+                         reason, it is distributed directly rather than through the Mac App Store. \
+                         It runs under your normal user account, not as root. The sandbox limits:",
+                    )
+                    .size(11.0)
+                    .color(TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+
+            ui.add_space(6.0);
+
+            for (title, desc) in [
+                (
+                    "System Process Tree",
+                    "Inspecting system-wide processes, parent-child dependencies, memory footprints, \
+                     threads, file descriptors, and disk I/O via KERN_PROC_ALL and libproc is \
+                     blocked inside App Store sandboxes.",
+                ),
+                (
+                    "Hardware & USB Trees",
+                    "Traversing full IOKit IOService, IODeviceTree, and IOUSB device hierarchies \
+                     plus Metal IOAccelerator counters requires unsandboxed registry read access.",
+                ),
+                (
+                    "Native Network Tools",
+                    "Running built-in macOS diagnostics (/sbin/ping, /usr/sbin/traceroute, \
+                     /usr/bin/dig, /usr/sbin/netstat, /usr/bin/networkQuality) is restricted for \
+                     sandboxed App Store apps.",
+                ),
+            ] {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    draw_status_dot(ui, ACCENT_VIOLET);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(
+                            egui::RichText::new(title)
+                                .size(11.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(desc)
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+                ui.add_space(3.0);
+            }
+        });
+
+    let bar = Rect::from_min_max(
+        Pos2::new(panel.response.rect.left() + 1.0, panel.response.rect.top() + 8.0),
+        Pos2::new(panel.response.rect.left() + 3.5, panel.response.rect.bottom() - 8.0),
+    );
+    ui.painter()
+        .rect_filled(bar, CornerRadius::same(2), ACCENT_VIOLET);
 }
 
 /// Renders the open-source License card detailing the Apache License, Version 2.0

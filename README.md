@@ -15,7 +15,7 @@ Native Apple Silicon (`arm64`) macOS system analysis and utility suite written i
 - **Download Latest Release**: [OpenMacAnalysis GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases)
   - **`OpenMacAnalysis-macOS-arm64.dmg`** *(Recommended — drag-to-Applications installer, signed, notarized & stapled)*
   - **`OpenMacAnalysis-macOS-arm64.zip`** *(Signed, notarized & stapled `.app` archive)*
-  - **`OpenMacAnalysis-v1.0.0-source.zip`** *(Clean source bundle for building locally)*
+  - **`OpenMacAnalysis-v1.0.1-source.zip`** *(Clean source bundle for building locally)*
   - **`SHA256SUMS.txt`** *(SHA-256 checksums for verifying downloads)*
 
 ### Install Steps (Pre-Built Notarized Installer)
@@ -33,8 +33,8 @@ Native Apple Silicon (`arm64`) macOS system analysis and utility suite written i
 Prefer compiling locally? Prerequisites: Xcode Command Line Tools (`xcode-select --install`) and Rust (`https://rustup.rs`).
 
 ```bash
-unzip ~/Downloads/OpenMacAnalysis-v1.0.0-source.zip -d ~/Downloads
-cd ~/Downloads/OpenMacAnalysis-1.0.0
+unzip ~/Downloads/OpenMacAnalysis-v1.0.1-source.zip -d ~/Downloads
+cd ~/Downloads/OpenMacAnalysis-1.0.1
 
 # Option A — Compile & run directly:
 cargo run --release
@@ -94,11 +94,12 @@ open /Applications/OpenMacAnalysis.app
   - **DNS Query**: Record lookups (`A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `PTR`, `ANY`) via `/usr/bin/dig` with structured Answers table and optional custom resolver
   - **Route Display**: Filterable IPv4/IPv6 kernel routing table (`/usr/sbin/netstat -rn`) plus live streaming `/usr/sbin/traceroute`
   - **Whois**: Domain & IP `/usr/bin/whois` lookups with extracted registration highlights and live output filtering
-  - **Network Speed Test**: Native macOS `/usr/bin/networkQuality` test with visual Download Mbps, Upload Mbps, Responsiveness (RPM), and Idle/Loaded Latency gauges, automatic CSV history logging (`~/Library/Application Support/OpenMacAnalysis/speed_test_history.csv`), and historical Download & Upload comparison graphs
+  - **Network Speed Test**: Native macOS `/usr/bin/networkQuality` test with visual Download Mbps, Upload Mbps, Responsiveness (RPM), and Idle/Loaded Latency gauges, automatic CSV history logging (`~/Library/Application Support/OpenMacAnalysis/speed_test_history.csv`), and historical Download & Upload comparison graphs; choose Apple's nearest edge or a nearby HTTPS server (list fetched from `www.speedtest.net` when the Speed Test opens)
 - **About & Auto Update Check**
   - Space-age diagnostic artwork showcase (`about_banner.png` & holographic app emblem) with custom HUD corner brackets and glowing ECG telemetry pulse divider
-  - Application name, Cargo version (`v1.0.0`), platform summary, clickable GitHub repository link with clipboard copy helper, and full scrollable Apache License 2.0 viewer
+  - Application name, Cargo version (`v1.0.1`), platform summary, clickable GitHub repository link with clipboard copy helper, and full scrollable Apache License 2.0 viewer
   - Background update-checker thread (`github-update-checker`) automatically compares the running version against GitHub Releases on launch (and on demand via **Check Updates**) without blocking the UI
+  - Project description, technical connections summary, privacy details (what is read, saved, and visible to outside servers), and an explanation of why the app is distributed outside the App Store sandbox
 - **Privacy Redaction Mode**
   - Launch with `--redact` to safely share live views or bug reports with serial numbers, hardware UUIDs, hostnames, IP/MAC addresses, Wi-Fi SSIDs, and local usernames masked.
 

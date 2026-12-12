@@ -14,7 +14,7 @@
 
 [package]
 name = "open-mac-analysis"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 authors = ["Joel Blackthorne"]
 license = "Apache-2.0"

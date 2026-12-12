@@ -19,15 +19,17 @@
 //! (`networkQuality`) with non-blocking streaming output and live graphs.
 
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 
 use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::metrics::tools::{
-    DnsSummary, PingStats, RouteEntry, RunningToolJob, SpeedTestHistoryEntry, SpeedTestResult,
-    ToolEvent, WhoisHighlights, append_speed_test_history, current_local_datetime,
-    default_speed_history_path, format_mb_per_sec, format_mbytes_per_sec, load_speed_test_history,
-    parse_dig_output, parse_network_quality_output, parse_whois_highlights, query_routing_table,
-    validate_host_input,
+    DnsSummary, PingStats, RouteEntry, RunningToolJob, SpeedServerProbeResult,
+    SpeedTestHistoryEntry, SpeedTestResult, SpeedTestServer, SpeedTestServerKind, ToolEvent,
+    WhoisHighlights, append_speed_test_history, current_local_datetime, default_speed_history_path,
+    format_mb_per_sec, format_mbytes_per_sec, load_speed_test_history, parse_dig_output,
+    parse_network_quality_output, parse_whois_highlights, query_routing_table,
+    spawn_speed_server_discovery, spawn_speed_server_probe, validate_host_input,
 };
 
 use super::theme::{
@@ -234,6 +236,20 @@ pub struct ToolsViewState {
     speed_history_loaded: bool,
     /// Optional non-fatal CSV persistence warning or error message.
     speed_history_error: Option<String>,
+    /// Available speed-test server locations (Apple Auto plus detected nearby HTTPS servers).
+    speed_servers: Vec<SpeedTestServer>,
+    /// Index into `speed_servers` for the user's selected test server location.
+    speed_selected_server_idx: usize,
+    /// `true` once automatic nearby speed-test server discovery has been initiated.
+    speed_servers_loaded: bool,
+    /// Channel receiver for an in-flight background nearby server discovery thread.
+    speed_servers_rx: Option<Receiver<Result<Vec<SpeedTestServer>, String>>>,
+    /// Optional non-fatal notice if nearby server discovery fell back to Apple Auto.
+    speed_servers_error: Option<String>,
+    /// Channel receiver for a lightweight live probe of the selected server's latency and IP.
+    speed_probe_rx: Option<Receiver<SpeedServerProbeResult>>,
+    /// Temporary `networkQuality -C` JSON config file created for the active custom server test.
+    speed_active_config_path: Option<PathBuf>,
 }
 
 impl Default for ToolsViewState {
@@ -291,6 +307,13 @@ impl Default for ToolsViewState {
             speed_history: Vec::new(),
             speed_history_loaded: false,
             speed_history_error: None,
+            speed_servers: vec![SpeedTestServer::apple_auto(None)],
+            speed_selected_server_idx: 0,
+            speed_servers_loaded: false,
+            speed_servers_rx: None,
+            speed_servers_error: None,
+            speed_probe_rx: None,
+            speed_active_config_path: None,
         }
     }
 }
@@ -458,12 +481,18 @@ impl ToolsViewState {
                                 Some(format!("networkQuality exited with status {code}"));
                         }
                         self.speed_result = parse_network_quality_output(&self.speed_lines);
+                        if let Some(cfg_path) = self.speed_active_config_path.take() {
+                            let _ = std::fs::remove_file(cfg_path);
+                        }
                         if !cancelled {
                             let now_local = current_local_datetime();
                             self.speed_result.completed_at_local = Some(now_local);
+                            let server_label =
+                                self.selected_speed_server().map(SpeedTestServer::history_label);
                             if let Some(entry) = SpeedTestHistoryEntry::from_result(
                                 &self.speed_result,
                                 self.speed_sequential,
+                                server_label,
                             ) {
                                 self.record_speed_test_entry(entry);
                             }
@@ -471,6 +500,9 @@ impl ToolsViewState {
                         finished = true;
                     }
                     ToolEvent::Error(e) => {
+                        if let Some(cfg_path) = self.speed_active_config_path.take() {
+                            let _ = std::fs::remove_file(cfg_path);
+                        }
                         self.speed_error = Some(e);
                         finished = true;
                     }
@@ -480,6 +512,59 @@ impl ToolsViewState {
                 self.speed_job = None;
             } else {
                 any_running = true;
+            }
+        }
+
+        // Poll background nearby speed-test server discovery thread.
+        if let Some(rx) = &self.speed_servers_rx {
+            match rx.try_recv() {
+                Ok(Ok(servers)) => {
+                    let prev_id = self.selected_speed_server().map(|s| s.id.clone());
+                    self.speed_servers = if servers.is_empty() {
+                        vec![SpeedTestServer::apple_auto(None)]
+                    } else {
+                        servers
+                    };
+                    self.speed_selected_server_idx = prev_id
+                        .and_then(|id| self.speed_servers.iter().position(|s| s.id == id))
+                        .unwrap_or(0);
+                    self.speed_servers_error = None;
+                    self.speed_servers_rx = None;
+                    self.trigger_speed_server_probe(ctx);
+                }
+                Ok(Err(err)) => {
+                    self.speed_servers_error = Some(err);
+                    self.speed_servers_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.speed_servers_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    any_running = true;
+                }
+            }
+        }
+
+        // Poll lightweight live latency/IP probe for the currently selected speed-test server.
+        if let Some(rx) = &self.speed_probe_rx {
+            match rx.try_recv() {
+                Ok(probe) => {
+                    if let Some(srv) = self
+                        .speed_servers
+                        .iter_mut()
+                        .find(|s| s.id == probe.server_id)
+                    {
+                        srv.probe_latency_ms = probe.latency_ms;
+                        srv.resolved_ip = probe.resolved_ip;
+                    }
+                    self.speed_probe_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.speed_probe_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    any_running = true;
+                }
             }
         }
 
@@ -522,6 +607,49 @@ impl ToolsViewState {
                 self.speed_history_error = Some(err);
             }
         }
+    }
+
+    /// Returns a reference to the currently selected [`SpeedTestServer`], if any.
+    ///
+    /// # Returns
+    /// `Some(&SpeedTestServer)` for the active dropdown selection, falling back to index `0`.
+    fn selected_speed_server(&self) -> Option<&SpeedTestServer> {
+        self.speed_servers
+            .get(self.speed_selected_server_idx)
+            .or_else(|| self.speed_servers.first())
+    }
+
+    /// Launches a background thread to detect Apple's nearest edge and nearby HTTPS speed-test servers.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable tools state storing the discovery channel handle.
+    /// - `ctx`: Global `egui` context notified once discovery completes.
+    fn trigger_speed_server_discovery(&mut self, ctx: &egui::Context) {
+        if self.speed_servers_rx.is_some() {
+            return;
+        }
+        self.speed_servers_loaded = true;
+        self.speed_servers_error = None;
+        let repaint = ctx.clone();
+        self.speed_servers_rx = Some(spawn_speed_server_discovery(move || {
+            repaint.request_repaint();
+        }));
+    }
+
+    /// Launches a lightweight background probe to measure TCP connect latency and resolved IP
+    /// for the currently selected speed-test server.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable tools state storing the probe channel handle.
+    /// - `ctx`: Global `egui` context notified when the probe finishes.
+    fn trigger_speed_server_probe(&mut self, ctx: &egui::Context) {
+        let Some(server) = self.selected_speed_server().cloned() else {
+            return;
+        };
+        let repaint = ctx.clone();
+        self.speed_probe_rx = Some(spawn_speed_server_probe(server, move || {
+            repaint.request_repaint();
+        }));
     }
 
     /// Appends a completed [`SpeedTestHistoryEntry`] to the CSV log and in-memory history list.
@@ -573,8 +701,69 @@ impl ToolsViewState {
         );
         self.refresh_routes(redact);
 
-        // Populate in-memory sample speed test history for documentation screenshots
-        // without touching the user's real CSV file on disk.
+        // Populate in-memory sample speed test servers & history for documentation screenshots
+        // without touching the user's real CSV file or exposing real location/IP data.
+        self.speed_servers_loaded = true;
+        self.speed_servers_error = None;
+        self.speed_servers = vec![
+            SpeedTestServer {
+                id: "apple-auto".into(),
+                kind: SpeedTestServerKind::AppleEdge,
+                location: "Auto (Nearest Apple Edge)".into(),
+                country: "Automatic".into(),
+                country_code: String::new(),
+                sponsor: "Apple CDN (networkQuality)".into(),
+                host: "edge-pop.example.aaplimg.com".into(),
+                distance_km: None,
+                latitude: None,
+                longitude: None,
+                probe_latency_ms: Some(14.1),
+                resolved_ip: Some("198.51.100.10".into()),
+            },
+            SpeedTestServer {
+                id: "72771".into(),
+                kind: SpeedTestServerKind::CustomHttps,
+                location: "Austin, TX".into(),
+                country: "United States".into(),
+                country_code: "US".into(),
+                sponsor: "Example Fiber".into(),
+                host: "speedtest.example-fiber.net:8080".into(),
+                distance_km: Some(11.0),
+                latitude: Some(30.2672),
+                longitude: Some(-97.7431),
+                probe_latency_ms: Some(12.4),
+                resolved_ip: Some("198.51.100.42".into()),
+            },
+            SpeedTestServer {
+                id: "68132".into(),
+                kind: SpeedTestServerKind::CustomHttps,
+                location: "San Antonio, TX".into(),
+                country: "United States".into(),
+                country_code: "US".into(),
+                sponsor: "Metro Telecom".into(),
+                host: "speedtest-sat.example.net:8080".into(),
+                distance_km: Some(62.0),
+                latitude: Some(29.4241),
+                longitude: Some(-98.4936),
+                probe_latency_ms: Some(18.6),
+                resolved_ip: Some("198.51.100.62".into()),
+            },
+            SpeedTestServer {
+                id: "68860".into(),
+                kind: SpeedTestServerKind::CustomHttps,
+                location: "Houston, TX".into(),
+                country: "United States".into(),
+                country_code: "US".into(),
+                sponsor: "Gulf Coast Net".into(),
+                host: "speedtest-hou.example.net:8080".into(),
+                distance_km: Some(149.0),
+                latitude: Some(29.7604),
+                longitude: Some(-95.3698),
+                probe_latency_ms: Some(24.2),
+                resolved_ip: Some("198.51.100.88".into()),
+            },
+        ];
+        self.speed_selected_server_idx = 1;
         self.speed_history_loaded = true;
         self.speed_history_error = None;
         let now_local = current_local_datetime();
@@ -589,6 +778,8 @@ impl ToolsViewState {
             completed_at_local: Some(now_local),
         };
         self.speed_lines = vec![
+            "Selected Server: Austin, TX (Example Fiber) -> speedtest.example-fiber.net:8080"
+                .to_string(),
             "==== SUMMARY ====".to_string(),
             "Uplink capacity: 194.200 Mbps".to_string(),
             "Downlink capacity: 412.600 Mbps".to_string(),
@@ -607,6 +798,7 @@ impl ToolsViewState {
                 loaded_latency_ms: Some(32.6),
                 interface_name: Some("en0".into()),
                 mode: "parallel".into(),
+                server_label: Some("Apple Edge (Auto)".into()),
             },
             SpeedTestHistoryEntry {
                 timestamp_utc: "2026-12-11T16:25:00Z".into(),
@@ -618,6 +810,7 @@ impl ToolsViewState {
                 loaded_latency_ms: Some(31.2),
                 interface_name: Some("en0".into()),
                 mode: "parallel".into(),
+                server_label: Some("Austin TX (Example Fiber)".into()),
             },
             SpeedTestHistoryEntry {
                 timestamp_utc: "2026-12-11T17:40:00Z".into(),
@@ -629,6 +822,7 @@ impl ToolsViewState {
                 loaded_latency_ms: Some(37.3),
                 interface_name: Some("en0".into()),
                 mode: "parallel".into(),
+                server_label: Some("San Antonio TX (Metro Telecom)".into()),
             },
             SpeedTestHistoryEntry {
                 timestamp_utc: "2026-12-11T19:05:00Z".into(),
@@ -640,6 +834,7 @@ impl ToolsViewState {
                 loaded_latency_ms: Some(29.4),
                 interface_name: Some("en0".into()),
                 mode: "parallel".into(),
+                server_label: Some("Austin TX (Example Fiber)".into()),
             },
             SpeedTestHistoryEntry {
                 timestamp_utc: "2026-12-11T20:30:00Z".into(),
@@ -651,6 +846,7 @@ impl ToolsViewState {
                 loaded_latency_ms: Some(30.3),
                 interface_name: Some("en0".into()),
                 mode: "parallel".into(),
+                server_label: Some("Austin TX (Example Fiber)".into()),
             },
         ];
     }
@@ -1568,7 +1764,12 @@ fn render_speed_test_tool(
     if !state.speed_history_loaded {
         state.reload_speed_history();
     }
+    if !state.speed_servers_loaded {
+        state.trigger_speed_server_discovery(ctx);
+    }
     let running = state.speed_job.is_some();
+    let discovering = state.speed_servers_rx.is_some();
+    let probing = state.speed_probe_rx.is_some();
 
     card_frame().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -1621,25 +1822,45 @@ fn render_speed_test_tool(
                 };
                 match iface_res {
                     Ok(iface) => {
-                        state.speed_error = None;
-                        state.speed_lines.clear();
-                        state.speed_result = SpeedTestResult::default();
-                        let mut args = vec!["-v".to_string()];
-                        if state.speed_sequential {
-                            args.push("-s".to_string());
+                        let selected = state
+                            .selected_speed_server()
+                            .cloned()
+                            .unwrap_or_else(|| SpeedTestServer::apple_auto(None));
+                        match selected.write_network_quality_config() {
+                            Ok(cfg_path_opt) => {
+                                state.speed_error = None;
+                                state.speed_lines.clear();
+                                state.speed_lines.push(format!(
+                                    "Selected Server: {} ({}) -> {}",
+                                    selected.location, selected.sponsor, selected.host
+                                ));
+                                state.speed_result = SpeedTestResult::default();
+                                let mut args = vec!["-v".to_string()];
+                                if let Some(cfg_path) = cfg_path_opt {
+                                    args.push("-C".to_string());
+                                    args.push(format!("file://{}", cfg_path.display()));
+                                    state.speed_active_config_path = Some(cfg_path);
+                                } else {
+                                    state.speed_active_config_path = None;
+                                }
+                                if state.speed_sequential {
+                                    args.push("-s".to_string());
+                                }
+                                if let Some(i) = iface {
+                                    args.push("-I".to_string());
+                                    args.push(i);
+                                }
+                                let repaint = ctx.clone();
+                                state.speed_job = Some(RunningToolJob::spawn(
+                                    "/usr/bin/networkQuality",
+                                    args,
+                                    move || {
+                                        repaint.request_repaint();
+                                    },
+                                ));
+                            }
+                            Err(e) => state.speed_error = Some(e),
                         }
-                        if let Some(i) = iface {
-                            args.push("-I".to_string());
-                            args.push(i);
-                        }
-                        let repaint = ctx.clone();
-                        state.speed_job = Some(RunningToolJob::spawn(
-                            "/usr/bin/networkQuality",
-                            args,
-                            move || {
-                                repaint.request_repaint();
-                            },
-                        ));
                     }
                     Err(e) => state.speed_error = Some(format!("Interface: {e}")),
                 }
@@ -1672,6 +1893,83 @@ fn render_speed_test_tool(
         if let Some(err) = &state.speed_error {
             ui.add_space(6.0);
             ui.label(egui::RichText::new(err).size(11.5).color(ACCENT_RED));
+        }
+
+        // Server location pull-down + live nearby server detection controls.
+        ui.add_space(8.0);
+        let prev_idx = state.speed_selected_server_idx;
+        let mut refresh_servers_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Server Location:")
+                    .size(11.5)
+                    .strong()
+                    .color(TEXT_SECONDARY),
+            );
+
+            let selected_text = state
+                .selected_speed_server()
+                .map(SpeedTestServer::dropdown_label)
+                .unwrap_or_else(|| "Auto - Nearest Apple Edge".to_string());
+
+            ui.add_enabled_ui(!running, |ui| {
+                egui::ComboBox::from_id_salt("speed_test_server_location_combo")
+                    .width(340.0)
+                    .selected_text(
+                        egui::RichText::new(selected_text)
+                            .size(11.5)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (idx, srv) in state.speed_servers.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut state.speed_selected_server_idx,
+                                idx,
+                                srv.dropdown_label(),
+                            );
+                        }
+                    });
+            });
+
+            if discovering {
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new("Detecting nearby locations...")
+                        .size(11.0)
+                        .color(ACCENT_CYAN),
+                );
+            } else {
+                if ui.small_button("Refresh Locations").clicked() {
+                    refresh_servers_clicked = true;
+                }
+                let nearby_count = state.speed_servers.len().saturating_sub(1);
+                if nearby_count > 0 {
+                    draw_pill(
+                        ui,
+                        ACCENT_BLUE,
+                        "Nearby",
+                        &format!("{nearby_count} detected"),
+                    );
+                }
+            }
+        });
+
+        if refresh_servers_clicked {
+            state.trigger_speed_server_discovery(ctx);
+        }
+        if state.speed_selected_server_idx != prev_idx {
+            state.trigger_speed_server_probe(ctx);
+        }
+
+        if let Some(warn) = &state.speed_servers_error {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(warn).size(10.5).color(ACCENT_AMBER));
+        }
+
+        // Selected Test Server Details panel displaying rich metadata for the active choice.
+        if let Some(selected_server) = state.selected_speed_server().cloned() {
+            ui.add_space(8.0);
+            render_speed_server_details_card(ui, &selected_server, probing, redact);
         }
 
         ui.add_space(12.0);
@@ -1774,12 +2072,12 @@ fn render_speed_test_tool(
             );
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         render_console_output(
             ui,
             ctx,
             "speed_console",
-            170.0,
+            125.0,
             &state.speed_lines,
             "Click 'Run Speed Test' to measure Download, Upload, and Responsiveness (RPM) via Apple's native networkQuality tool (~10-15s). Completed runs are saved automatically to CSV.",
         );
@@ -1787,6 +2085,174 @@ fn render_speed_test_tool(
 
     // Bottom Historical Comparison Card: two graphs comparing historical Download & Upload speeds
     render_speed_history_card(ui, redact, state);
+}
+
+/// Renders the recessed details card describing the currently selected speed-test server
+/// (location, sponsor/provider, endpoint hostname, resolved IP, coordinates/distance, live ping,
+/// and `networkQuality` protocol mode).
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `server`: Selected [`SpeedTestServer`] whose metadata is displayed.
+/// - `probing`: `true` while a live TCP/HTTPS connect probe is in flight for `server`.
+/// - `redact`: When `true`, scrubs resolved IP addresses to RFC 5737 documentation notation.
+fn render_speed_server_details_card(
+    ui: &mut Ui,
+    server: &SpeedTestServer,
+    probing: bool,
+    redact: bool,
+) {
+    let frame = egui::Frame::NONE
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_CYAN, 85)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            // Top summary row with status dot, title, sponsor, distance, and live connect latency.
+            ui.horizontal_wrapped(|ui| {
+                let dot_color = if probing {
+                    ACCENT_CYAN
+                } else if server.probe_latency_ms.is_some() {
+                    ACCENT_EMERALD
+                } else {
+                    ACCENT_BLUE
+                };
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                let p = ui.painter();
+                p.circle_filled(dot_rect.center(), 4.5, with_alpha(dot_color, 45));
+                p.circle_filled(dot_rect.center(), 2.5, dot_color);
+
+                ui.label(
+                    egui::RichText::new("Selected Test Server")
+                        .size(11.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                draw_pill(ui, ACCENT_CYAN, "Provider", &server.sponsor);
+
+                if let Some(km) = server.distance_km {
+                    let miles = km * 0.621_371;
+                    draw_pill(
+                        ui,
+                        ACCENT_VIOLET,
+                        "Distance",
+                        &format!("{km:.0} km ({miles:.1} mi)"),
+                    );
+                } else {
+                    draw_pill(ui, ACCENT_VIOLET, "Routing", "Auto Nearest Edge");
+                }
+
+                if probing {
+                    draw_pill(ui, ACCENT_CYAN, "Connect", "Probing...");
+                } else if let Some(ms) = server.probe_latency_ms {
+                    let ping_col = if ms < 35.0 {
+                        ACCENT_EMERALD
+                    } else if ms < 80.0 {
+                        ACCENT_AMBER
+                    } else {
+                        ACCENT_ORANGE
+                    };
+                    draw_pill(ui, ping_col, "Connect Ping", &format!("{ms:.1} ms"));
+                }
+            });
+
+            ui.add_space(6.0);
+
+            let full_location = if server.country.is_empty() || server.kind == SpeedTestServerKind::AppleEdge {
+                server.location.clone()
+            } else if server.country_code.is_empty() {
+                format!("{}, {}", server.location, server.country)
+            } else {
+                format!("{}, {} ({})", server.location, server.country, server.country_code)
+            };
+
+            let ip_text = match server.resolved_ip.as_deref() {
+                Some(_) if redact => "198.51.100.42".to_string(),
+                Some(ip) => ip.to_string(),
+                None if probing => "Resolving...".to_string(),
+                None => "—".to_string(),
+            };
+
+            let coords_text = match (server.latitude, server.longitude) {
+                (Some(lat), Some(lon)) => format!("{lat:.4}, {lon:.4}"),
+                _ => "Anycast / Managed by Apple CDN".to_string(),
+            };
+
+            let engine_text = match server.kind {
+                SpeedTestServerKind::AppleEdge => {
+                    "HTTPS · Apple networkQuality (Default Config)".to_string()
+                }
+                SpeedTestServerKind::CustomHttps => {
+                    format!(
+                        "HTTPS · Apple networkQuality (-C) · Server ID #{}",
+                        server.id
+                    )
+                }
+            };
+
+            // Responsive 2-column metadata grid so all server details stay compact and legible.
+            let wide = ui.available_width() >= 760.0;
+            if wide {
+                ui.columns(2, |cols| {
+                    egui::Grid::new("speed_server_details_left")
+                        .num_columns(2)
+                        .spacing(Vec2::new(12.0, 3.0))
+                        .show(&mut cols[0], |ui| {
+                            server_detail_row(ui, "Location", &full_location, TEXT_PRIMARY);
+                            server_detail_row(ui, "Endpoint", &server.host, ACCENT_CYAN);
+                            server_detail_row(ui, "Protocol", &engine_text, TEXT_SECONDARY);
+                        });
+                    egui::Grid::new("speed_server_details_right")
+                        .num_columns(2)
+                        .spacing(Vec2::new(12.0, 3.0))
+                        .show(&mut cols[1], |ui| {
+                            server_detail_row(ui, "Sponsor", &server.sponsor, TEXT_PRIMARY);
+                            server_detail_row(ui, "Server IP", &ip_text, TEXT_SECONDARY);
+                            server_detail_row(ui, "Coordinates", &coords_text, TEXT_MUTED);
+                        });
+                });
+            } else {
+                egui::Grid::new("speed_server_details_single")
+                    .num_columns(2)
+                    .spacing(Vec2::new(12.0, 3.0))
+                    .show(ui, |ui| {
+                        server_detail_row(ui, "Location", &full_location, TEXT_PRIMARY);
+                        server_detail_row(ui, "Sponsor", &server.sponsor, TEXT_PRIMARY);
+                        server_detail_row(ui, "Endpoint", &server.host, ACCENT_CYAN);
+                        server_detail_row(ui, "Server IP", &ip_text, TEXT_SECONDARY);
+                        server_detail_row(ui, "Coordinates", &coords_text, TEXT_MUTED);
+                        server_detail_row(ui, "Protocol", &engine_text, TEXT_SECONDARY);
+                    });
+            }
+        });
+
+    // Subtle neon cyan accent bar on the left edge of the Selected Test Server panel.
+    let bar = Rect::from_min_max(
+        Pos2::new(frame.response.rect.left() + 1.0, frame.response.rect.top() + 8.0),
+        Pos2::new(frame.response.rect.left() + 3.5, frame.response.rect.bottom() - 8.0),
+    );
+    ui.painter()
+        .rect_filled(bar, CornerRadius::same(2), ACCENT_CYAN);
+}
+
+/// Renders one label/value detail row inside the Selected Test Server metadata grid.
+///
+/// # Parameters
+/// - `ui`: Target `egui` grid region.
+/// - `label`: Muted left-column field label.
+/// - `value`: Monospace right-column value string.
+/// - `color`: Foreground color applied to `value`.
+fn server_detail_row(ui: &mut Ui, label: &str, value: &str, color: egui::Color32) {
+    ui.label(egui::RichText::new(label).size(10.5).color(TEXT_MUTED));
+    ui.label(
+        egui::RichText::new(value)
+            .size(10.5)
+            .monospace()
+            .color(color),
+    );
+    ui.end_row();
 }
 
 /// Renders the bottom CSV history card with two comparison graphs (Historical Download Speed
@@ -1962,12 +2428,13 @@ fn render_speed_history_card(ui: &mut Ui, redact: bool, state: &mut ToolsViewSta
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             egui::Grid::new("speed_history_grid")
-                                .num_columns(7)
-                                .spacing(Vec2::new(16.0, 4.0))
+                                .num_columns(8)
+                                .spacing(Vec2::new(14.0, 4.0))
                                 .striped(true)
                                 .show(ui, |ui| {
                                     for hdr in [
                                         "Date / Time (Local)",
+                                        "Server",
                                         "Download",
                                         "Upload",
                                         "RPM",
@@ -1990,6 +2457,16 @@ fn render_speed_history_card(ui: &mut Ui, redact: bool, state: &mut ToolsViewSta
                                                 .size(10.5)
                                                 .monospace()
                                                 .color(TEXT_SECONDARY),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(
+                                                entry
+                                                    .server_label
+                                                    .as_deref()
+                                                    .unwrap_or("Apple Edge (Auto)"),
+                                            )
+                                            .size(10.5)
+                                            .color(TEXT_PRIMARY),
                                         );
                                         ui.label(
                                             egui::RichText::new(format_mb_per_sec(entry.download_mbps))

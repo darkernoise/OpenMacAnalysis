@@ -597,7 +597,575 @@ pub struct SpeedTestResult {
 }
 
 /// CSV header written at the top of `speed_test_history.csv`.
-pub const SPEED_HISTORY_CSV_HEADER: &str = "timestamp_utc,download_mbps,upload_mbps,responsiveness_rpm,responsiveness_rating,idle_latency_ms,loaded_latency_ms,interface,mode";
+pub const SPEED_HISTORY_CSV_HEADER: &str = "timestamp_utc,download_mbps,upload_mbps,responsiveness_rpm,responsiveness_rating,idle_latency_ms,loaded_latency_ms,interface,mode,server";
+
+/// Public Apple `networkQuality` configuration endpoint returning the nearest Apple edge host.
+const APPLE_NQ_CONFIG_URL: &str = "https://mensura.cdn-apple.com/api/v1/gm/config";
+
+/// Public nearby speed-test server directory returning HTTPS servers sorted near the user.
+const NEARBY_SPEED_SERVERS_URL: &str =
+    "https://www.speedtest.net/api/js/servers?engine=js&limit=20";
+
+/// Classification of a selectable speed-test server endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeedTestServerKind {
+    /// Apple's default auto-routed `networkQuality` CDN edge (`mensura.cdn-apple.com`).
+    AppleEdge,
+    /// Nearby HTTPS speed-test server executed via `/usr/bin/networkQuality -C file://...`.
+    CustomHttps,
+}
+
+/// Metadata describing a single selectable speed-test server location.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpeedTestServer {
+    /// Unique server identifier (`"apple-auto"` or directory ID such as `"16089"`).
+    pub id: String,
+    /// Execution backend kind (`AppleEdge` or `CustomHttps`).
+    pub kind: SpeedTestServerKind,
+    /// City/region display label (e.g., `"Austin, TX"` or `"Auto (Nearest Apple Edge)"`).
+    pub location: String,
+    /// Country name (e.g., `"United States"`).
+    pub country: String,
+    /// Two-letter ISO country code (e.g., `"US"`).
+    pub country_code: String,
+    /// Operating provider or sponsor name (e.g., `"University of Texas, Austin"`, `"Apple CDN"`).
+    pub sponsor: String,
+    /// Server hostname with optional port (e.g., `"speedtest.example.net:8080"`).
+    pub host: String,
+    /// Approximate geodesic distance from the user in kilometers (`None` for auto-routed edge).
+    pub distance_km: Option<f64>,
+    /// Optional server latitude in decimal degrees.
+    pub latitude: Option<f64>,
+    /// Optional server longitude in decimal degrees.
+    pub longitude: Option<f64>,
+    /// Optional live TCP connect latency measured when the server is selected (ms).
+    pub probe_latency_ms: Option<f64>,
+    /// Optional resolved server IP address reported by the live probe.
+    pub resolved_ip: Option<String>,
+}
+
+impl SpeedTestServer {
+    /// Constructs the default Apple automatic nearest-edge server entry.
+    ///
+    /// # Parameters
+    /// - `endpoint`: Optional live edge hostname parsed from `mensura.cdn-apple.com/api/v1/gm/config`.
+    ///
+    /// # Returns
+    /// A [`SpeedTestServer`] representing Apple's auto-selected `networkQuality` edge.
+    pub fn apple_auto(endpoint: Option<String>) -> Self {
+        Self {
+            id: "apple-auto".to_string(),
+            kind: SpeedTestServerKind::AppleEdge,
+            location: "Auto (Nearest Apple Edge)".to_string(),
+            country: "Automatic".to_string(),
+            country_code: String::new(),
+            sponsor: "Apple CDN (networkQuality)".to_string(),
+            host: endpoint.unwrap_or_else(|| "mensura.cdn-apple.com".to_string()),
+            distance_km: None,
+            latitude: None,
+            longitude: None,
+            probe_latency_ms: None,
+            resolved_ip: None,
+        }
+    }
+
+    /// Formats a concise pull-down menu label showing location, sponsor, and distance.
+    ///
+    /// # Returns
+    /// Display string suitable for `egui::ComboBox` items.
+    pub fn dropdown_label(&self) -> String {
+        match self.kind {
+            SpeedTestServerKind::AppleEdge => "Auto - Nearest Apple Edge".to_string(),
+            SpeedTestServerKind::CustomHttps => {
+                let dist = self
+                    .distance_km
+                    .map(|km| format!(" ({km:.0} km)"))
+                    .unwrap_or_default();
+                if self.sponsor.is_empty() {
+                    format!("{}{dist}", self.location)
+                } else {
+                    format!("{} - {}{dist}", self.location, self.sponsor)
+                }
+            }
+        }
+    }
+
+    /// Formats a compact server label stored in `speed_test_history.csv`.
+    ///
+    /// # Returns
+    /// Sanitized compact server identifier (e.g. `"Apple Edge"` or `"Austin, TX (Fiberfirst)"`).
+    pub fn history_label(&self) -> String {
+        match self.kind {
+            SpeedTestServerKind::AppleEdge => "Apple Edge (Auto)".to_string(),
+            SpeedTestServerKind::CustomHttps => {
+                if self.sponsor.is_empty() {
+                    self.location.clone()
+                } else {
+                    format!("{} ({})", self.location, self.sponsor)
+                }
+            }
+        }
+    }
+
+    /// Returns the lightweight HTTPS URL used to probe server connectivity and latency.
+    ///
+    /// # Returns
+    /// Full HTTPS URL targeting a tiny `<= 1 KB` response on this server.
+    pub fn probe_url(&self) -> String {
+        match self.kind {
+            SpeedTestServerKind::AppleEdge => {
+                "https://mensura.cdn-apple.com/api/v1/gm/small".to_string()
+            }
+            SpeedTestServerKind::CustomHttps => {
+                format!("https://{}/download?size=1024", self.host)
+            }
+        }
+    }
+
+    /// Writes a temporary Apple `networkQuality` 6-URL JSON config file for custom HTTPS servers.
+    ///
+    /// Returns `Ok(None)` for [`SpeedTestServerKind::AppleEdge`] so `/usr/bin/networkQuality`
+    /// uses Apple's built-in default configuration.
+    ///
+    /// # Returns
+    /// `Ok(Some(PathBuf))` pointing to the generated JSON config file for custom servers,
+    /// `Ok(None)` for Apple Auto, or `Err(String)` if the host is invalid or writing fails.
+    pub fn write_network_quality_config(&self) -> Result<Option<PathBuf>, String> {
+        if self.kind == SpeedTestServerKind::AppleEdge {
+            return Ok(None);
+        }
+        let host = validate_host_input(&self.host)
+            .map_err(|e| format!("Invalid speed test server host: {e}"))?;
+        let base = format!("https://{host}");
+        let json = format!(
+            "{{\n  \"version\": 1,\n  \"urls\": {{\n    \"small_https_download_url\": \"{base}/download?size=1024\",\n    \"large_https_download_url\": \"{base}/download?size=50000000\",\n    \"https_upload_url\": \"{base}/upload\",\n    \"small_download_url\": \"{base}/download?size=1024\",\n    \"large_download_url\": \"{base}/download?size=50000000\",\n    \"upload_url\": \"{base}/upload\"\n  }}\n}}\n"
+        );
+        let cfg_path = std::env::temp_dir().join(format!(
+            "openmac_nq_server_{}.json",
+            std::process::id()
+        ));
+        fs::write(&cfg_path, json)
+            .map_err(|e| format!("Failed to write networkQuality config: {e}"))?;
+        Ok(Some(cfg_path))
+    }
+}
+
+/// Result returned by a lightweight live TCP/HTTPS probe against a selected speed-test server.
+#[derive(Clone, Debug)]
+pub struct SpeedServerProbeResult {
+    /// Identifier of the probed [`SpeedTestServer`].
+    pub server_id: String,
+    /// Measured TCP connect latency in milliseconds, if reachable.
+    pub latency_ms: Option<f64>,
+    /// Resolved remote IP address reported by `/usr/bin/curl`, if available.
+    pub resolved_ip: Option<String>,
+}
+
+/// Spawns a background thread to detect Apple's nearest `networkQuality` edge and
+/// nearby public HTTPS speed-test server locations sorted by distance from the user.
+///
+/// # Parameters
+/// - `on_complete`: Thread-safe notification callback invoked once discovery finishes (e.g. `ctx.request_repaint()`).
+///
+/// # Returns
+/// `Receiver<Result<Vec<SpeedTestServer>, String>>` delivering the discovered server list
+/// (always starting with Apple's automatic nearest edge) or a descriptive network error.
+pub fn spawn_speed_server_discovery<F>(
+    on_complete: F,
+) -> Receiver<Result<Vec<SpeedTestServer>, String>>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::Builder::new()
+        .name("speed-server-discovery".to_string())
+        .spawn(move || {
+            let res = discover_nearby_speed_servers();
+            let _ = tx.send(res);
+            on_complete();
+        });
+    rx
+}
+
+/// Spawns a lightweight background probe thread to measure TCP connect latency and
+/// resolved IP address for a selected [`SpeedTestServer`].
+///
+/// # Parameters
+/// - `server`: Snapshot of the selected server to probe.
+/// - `on_complete`: Thread-safe callback invoked when the probe completes.
+///
+/// # Returns
+/// `Receiver<SpeedServerProbeResult>` delivering the measured latency and IP address.
+pub fn spawn_speed_server_probe<F>(
+    server: SpeedTestServer,
+    on_complete: F,
+) -> Receiver<SpeedServerProbeResult>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::Builder::new()
+        .name("speed-server-probe".to_string())
+        .spawn(move || {
+            let result = probe_speed_server(&server);
+            let _ = tx.send(result);
+            on_complete();
+        });
+    rx
+}
+
+/// Synchronously queries Apple's `networkQuality` config and the nearby public speed-test
+/// server directory using `/usr/bin/curl`.
+///
+/// # Returns
+/// `Ok(Vec<SpeedTestServer>)` beginning with Apple Nearest Edge followed by nearby HTTPS
+/// locations sorted by distance, or `Err(String)` if discovery failed completely.
+fn discover_nearby_speed_servers() -> Result<Vec<SpeedTestServer>, String> {
+    // 1. Discover Apple's live nearest edge hostname for the default Auto option.
+    let apple_endpoint = fetch_url_text(APPLE_NQ_CONFIG_URL, 5)
+        .ok()
+        .and_then(|body| parse_apple_test_endpoint(&body));
+    let mut servers = vec![SpeedTestServer::apple_auto(apple_endpoint)];
+
+    // 2. Query nearby HTTPS speed-test servers sorted by proximity to the user's location.
+    match fetch_url_text(NEARBY_SPEED_SERVERS_URL, 8) {
+        Ok(body) => {
+            let mut nearby = parse_nearby_speed_servers_json(&body);
+            nearby.sort_by(|a, b| {
+                a.distance_km
+                    .unwrap_or(f64::MAX)
+                    .partial_cmp(&b.distance_km.unwrap_or(f64::MAX))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            servers.extend(nearby);
+            Ok(servers)
+        }
+        Err(err) => {
+            // Still succeed with Apple Auto if the nearby directory couldn't be reached,
+            // returning an error only when no nearby locations were detected.
+            Err(format!("Nearby server lookup failed ({err}); using Apple Auto."))
+        }
+    }
+}
+
+/// Measures TCP connect latency and resolved IP for `server` using `/usr/bin/curl`.
+///
+/// # Parameters
+/// - `server`: Target [`SpeedTestServer`] to probe.
+///
+/// # Returns
+/// [`SpeedServerProbeResult`] containing measured connect latency (ms) and remote IP.
+fn probe_speed_server(server: &SpeedTestServer) -> SpeedServerProbeResult {
+    let url = server.probe_url();
+    let output = Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "-o",
+            "/dev/null",
+            "--connect-timeout",
+            "4",
+            "--max-time",
+            "6",
+            "-w",
+            "%{time_connect}|%{remote_ip}",
+            &url,
+        ])
+        .output();
+
+    if let Ok(out) = output {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut parts = text.trim().split('|');
+            let latency_ms = parts
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|&secs| secs > 0.0)
+                .map(|secs| secs * 1000.0);
+            let resolved_ip = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            return SpeedServerProbeResult {
+                server_id: server.id.clone(),
+                latency_ms,
+                resolved_ip,
+            };
+        }
+    }
+
+    SpeedServerProbeResult {
+        server_id: server.id.clone(),
+        latency_ms: None,
+        resolved_ip: None,
+    }
+}
+
+/// Fetches a UTF-8 response body from `url` via `/usr/bin/curl` with strict timeouts.
+///
+/// # Parameters
+/// - `url`: Target HTTPS URL.
+/// - `timeout_secs`: Maximum total transfer duration in seconds.
+///
+/// # Returns
+/// `Ok(String)` on HTTP 2xx success, or `Err(String)` on network or HTTP failure.
+fn fetch_url_text(url: &str, timeout_secs: u32) -> Result<String, String> {
+    let timeout_str = timeout_secs.to_string();
+    let output = Command::new("/usr/bin/curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "4",
+            "--max-time",
+            &timeout_str,
+            "-H",
+            "User-Agent: OpenMacAnalysis/1.0",
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("curl launch failed: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "request failed".to_string()
+        } else {
+            stderr
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Extracts `"test_endpoint"` from Apple's `mensura.cdn-apple.com/api/v1/gm/config` JSON.
+///
+/// # Parameters
+/// - `json`: Raw JSON string returned by Apple's `networkQuality` config endpoint.
+///
+/// # Returns
+/// `Some(String)` containing the nearest Apple edge hostname, or `None` if absent.
+pub fn parse_apple_test_endpoint(json: &str) -> Option<String> {
+    extract_json_field_str(json, "test_endpoint").filter(|s| !s.trim().is_empty())
+}
+
+/// Parses a JSON array of nearby speed-test server objects into HTTPS-capable [`SpeedTestServer`]s.
+///
+/// # Parameters
+/// - `json`: Raw JSON array string returned by the nearby server directory endpoint.
+///
+/// # Returns
+/// Deduplicated list of valid HTTPS [`SpeedTestServer`] entries with validated hostnames.
+pub fn parse_nearby_speed_servers_json(json: &str) -> Vec<SpeedTestServer> {
+    let mut servers = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for obj in split_top_level_json_objects(json) {
+        // Only include servers that advertise working HTTPS endpoints for networkQuality -C.
+        let https_ok = extract_json_field_raw(obj, "https_functional")
+            .map(|v| v.trim().trim_matches('"') == "1" || v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        if !https_ok {
+            continue;
+        }
+
+        let Some(host) = extract_json_field_str(obj, "host") else {
+            continue;
+        };
+        let Ok(clean_host) = validate_host_input(&host) else {
+            continue;
+        };
+
+        let id = extract_json_field_str(obj, "id")
+            .or_else(|| extract_json_field_raw(obj, "id").map(|s| s.trim().to_string()))
+            .unwrap_or_else(|| clean_host.clone());
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+
+        let location = extract_json_field_str(obj, "name").unwrap_or_else(|| clean_host.clone());
+        let country = extract_json_field_str(obj, "country").unwrap_or_default();
+        let country_code = extract_json_field_str(obj, "cc").unwrap_or_default();
+        let sponsor = extract_json_field_str(obj, "sponsor").unwrap_or_default();
+        let distance_km = extract_json_field_raw(obj, "distance")
+            .and_then(|v| v.trim().trim_matches('"').parse::<f64>().ok());
+        let latitude = extract_json_field_raw(obj, "lat")
+            .and_then(|v| v.trim().trim_matches('"').parse::<f64>().ok());
+        let longitude = extract_json_field_raw(obj, "lon")
+            .and_then(|v| v.trim().trim_matches('"').parse::<f64>().ok());
+
+        servers.push(SpeedTestServer {
+            id,
+            kind: SpeedTestServerKind::CustomHttps,
+            location,
+            country,
+            country_code,
+            sponsor,
+            host: clean_host,
+            distance_km,
+            latitude,
+            longitude,
+            probe_latency_ms: None,
+            resolved_ip: None,
+        });
+    }
+
+    servers
+}
+
+/// Splits a JSON array of objects (`[{...}, {...}]`) into individual `{...}` object slices,
+/// correctly respecting quoted strings and escape sequences.
+///
+/// # Parameters
+/// - `json`: Raw JSON array string.
+///
+/// # Returns
+/// Vector of string slices, each spanning one balanced `{...}` object inside the array.
+fn split_top_level_json_objects(json: &str) -> Vec<&str> {
+    let bytes = json.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut depth: usize = 0;
+    let mut in_str = false;
+    let mut obj_start: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(start) = obj_start.take() {
+                            out.push(&json[start..=i]);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    out
+}
+
+/// Extracts and unescapes a JSON string value for `key` inside a flat JSON object slice.
+///
+/// # Parameters
+/// - `obj`: Flat `{...}` JSON object slice.
+/// - `key`: Exact unescaped field key name to locate.
+///
+/// # Returns
+/// `Some(String)` containing the decoded string value, or `None` if not present or not a string.
+fn extract_json_field_str(obj: &str, key: &str) -> Option<String> {
+    let raw = extract_json_field_raw(obj, key)?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') {
+        read_json_quoted_str(trimmed, 0).map(|(s, _)| s)
+    } else {
+        None
+    }
+}
+
+/// Extracts the raw value slice (string literal, number, or boolean) for `key` inside a flat JSON object.
+///
+/// # Parameters
+/// - `obj`: Flat `{...}` JSON object slice.
+/// - `key`: Exact property name to look up.
+///
+/// # Returns
+/// `Some(&str)` spanning the raw JSON value token, or `None` if absent.
+fn extract_json_field_raw<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = obj.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let (token, next_i) = read_json_quoted_str(obj, i)?;
+            i = next_i;
+            let mut look = i;
+            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < bytes.len() && bytes[look] == b':' {
+                look += 1;
+                while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                    look += 1;
+                }
+                if token == key && look < bytes.len() {
+                    if bytes[look] == b'"' {
+                        let (_, end_i) = read_json_quoted_str(obj, look)?;
+                        return Some(&obj[look..end_i]);
+                    }
+                    let start = look;
+                    while look < bytes.len()
+                        && !matches!(bytes[look], b',' | b'}' | b']')
+                    {
+                        look += 1;
+                    }
+                    return Some(&obj[start..look]);
+                }
+                i = look;
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    None
+}
+
+/// Reads and unescapes a JSON double-quoted string beginning at byte offset `start`.
+///
+/// # Parameters
+/// - `s`: Input JSON string slice.
+/// - `start`: Byte index of the opening `'"'` quote.
+///
+/// # Returns
+/// `Some((unescaped, next_byte_index))` immediately after the closing quote, or `None` if unterminated.
+fn read_json_quoted_str(s: &str, start: usize) -> Option<(String, usize)> {
+    let mut chars = s[start..].char_indices();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some((rel_idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, start + rel_idx + 1)),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
 
 /// Single persisted record representing one completed network speed test run.
 #[derive(Clone, Debug, PartialEq)]
@@ -620,6 +1188,8 @@ pub struct SpeedTestHistoryEntry {
     pub interface_name: Option<String>,
     /// Execution mode (`"sequential"` or `"parallel"`).
     pub mode: String,
+    /// Optional selected server location label (e.g. `"Apple Edge (Auto)"` or `"Austin, TX (Fiberfirst)"`).
+    pub server_label: Option<String>,
 }
 
 impl SpeedTestHistoryEntry {
@@ -628,11 +1198,16 @@ impl SpeedTestHistoryEntry {
     /// # Parameters
     /// - `result`: Parsed speed test measurements from `/usr/bin/networkQuality -v`.
     /// - `sequential`: Whether the test ran in sequential (`-s`) mode instead of parallel mode.
+    /// - `server_label`: Optional human-readable label of the selected test server location.
     ///
     /// # Returns
     /// `Some(SpeedTestHistoryEntry)` when at least download or upload speed was measured, or
     /// `None` if neither bandwidth metric was parsed.
-    pub fn from_result(result: &SpeedTestResult, sequential: bool) -> Option<Self> {
+    pub fn from_result(
+        result: &SpeedTestResult,
+        sequential: bool,
+        server_label: Option<String>,
+    ) -> Option<Self> {
         if result.download_mbps.is_none() && result.upload_mbps.is_none() {
             return None;
         }
@@ -650,6 +1225,7 @@ impl SpeedTestHistoryEntry {
             } else {
                 "parallel".to_string()
             },
+            server_label,
         })
     }
 
@@ -673,9 +1249,10 @@ impl SpeedTestHistoryEntry {
             .unwrap_or_default();
         let iface = sanitize_csv_field(self.interface_name.as_deref().unwrap_or(""));
         let mode = sanitize_csv_field(&self.mode);
+        let server = sanitize_csv_field(self.server_label.as_deref().unwrap_or(""));
         let ts = sanitize_csv_field(&self.timestamp_utc);
         format!(
-            "{ts},{:.2},{:.2},{rpm},{rating},{idle},{loaded},{iface},{mode}",
+            "{ts},{:.2},{:.2},{rpm},{rating},{idle},{loaded},{iface},{mode},{server}",
             self.download_mbps, self.upload_mbps
         )
     }
@@ -725,6 +1302,11 @@ impl SpeedTestHistoryEntry {
             .filter(|s| !s.is_empty())
             .unwrap_or("parallel")
             .to_string();
+        let server_label = cols
+            .get(9)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         Some(Self {
             timestamp_utc,
@@ -736,6 +1318,7 @@ impl SpeedTestHistoryEntry {
             loaded_latency_ms,
             interface_name,
             mode,
+            server_label,
         })
     }
 
@@ -1163,6 +1746,7 @@ mod tests {
             loaded_latency_ms: Some(32.1),
             interface_name: Some("en0".into()),
             mode: "parallel".into(),
+            server_label: Some("Apple Edge (Auto)".into()),
         };
         let e2 = SpeedTestHistoryEntry {
             timestamp_utc: "2026-12-11T18:15:00Z".into(),
@@ -1174,6 +1758,7 @@ mod tests {
             loaded_latency_ms: Some(26.5),
             interface_name: Some("en0".into()),
             mode: "sequential".into(),
+            server_label: Some("Austin TX (Fiberfirst)".into()),
         };
 
         append_speed_test_history(&tmp, &e1).expect("append first speed test entry");
@@ -1185,5 +1770,43 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0], e1);
         assert_eq!(loaded[1], e2);
+
+        // Verify backwards compatibility with legacy 9-column CSV rows lacking a server column.
+        let legacy = SpeedTestHistoryEntry::from_csv_line(
+            "2026-12-11T18:00:00Z,400.00,150.00,1800,High,14.00,30.00,en0,parallel",
+        )
+        .expect("legacy 9-column CSV line must parse");
+        assert_eq!(legacy.server_label, None);
+    }
+
+    /// Verifies Apple config endpoint extraction, nearby server JSON parsing, and config generation.
+    #[test]
+    fn parses_nearby_speed_servers_and_apple_endpoint() {
+        let apple_cfg = r#"{ "version": 1, "test_endpoint": "usdal2-edge-fx-015.aaplimg.com" }"#;
+        assert_eq!(
+            parse_apple_test_endpoint(apple_cfg).as_deref(),
+            Some("usdal2-edge-fx-015.aaplimg.com")
+        );
+
+        let nearby_json = r#"[
+            {"id":"72771","name":"Austin, TX","country":"United States","cc":"US","sponsor":"Fiberfirst","distance":11,"lat":"30.2672","lon":"-97.7431","https_functional":1,"host":"austin.speedtest.fiberfirst.com:8080"},
+            {"id":"99999","name":"HTTP Only","country":"US","cc":"US","sponsor":"Old","distance":5,"https_functional":0,"host":"old.example.net:8080"}
+        ]"#;
+        let parsed = parse_nearby_speed_servers_json(nearby_json);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].location, "Austin, TX");
+        assert_eq!(parsed[0].sponsor, "Fiberfirst");
+        assert_eq!(parsed[0].distance_km, Some(11.0));
+        assert_eq!(parsed[0].host, "austin.speedtest.fiberfirst.com:8080");
+        assert!(parsed[0].dropdown_label().contains("Austin, TX"));
+
+        let cfg_path = parsed[0]
+            .write_network_quality_config()
+            .expect("custom server config should write")
+            .expect("custom server should return config path");
+        let cfg_text = fs::read_to_string(&cfg_path).expect("read generated config");
+        let _ = fs::remove_file(&cfg_path);
+        assert!(cfg_text.contains("https://austin.speedtest.fiberfirst.com:8080/download?size=50000000"));
+        assert!(cfg_text.contains("https://austin.speedtest.fiberfirst.com:8080/upload"));
     }
 }
