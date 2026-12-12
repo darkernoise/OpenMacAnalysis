@@ -26,6 +26,8 @@ APP_NAME="OpenMacAnalysis"
 APP_DIR="$ROOT_DIR/dist/${APP_NAME}.app"
 ZIP_PATH="$ROOT_DIR/dist/${APP_NAME}-macOS-arm64.zip"
 BIN_NAME="open-mac-analysis"
+APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
+APP_VERSION="${APP_VERSION:-1.0.0}"
 
 echo "Building release binary for native Apple Silicon (aarch64-apple-darwin)..."
 cd "$ROOT_DIR"
@@ -41,7 +43,7 @@ if [ -f "$ROOT_DIR/assets/AppIcon.icns" ]; then
     cp "$ROOT_DIR/assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
 
-cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+cat > "$APP_DIR/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -61,9 +63,9 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${APP_VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>

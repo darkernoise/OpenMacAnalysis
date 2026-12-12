@@ -12,12 +12,13 @@ Native Apple Silicon (`arm64`) macOS system analysis and utility suite written i
 
 Download the pre-built native Apple Silicon (`arm64`, macOS 13+) installation package directly from the repository:
 
-- **Direct Download (GitHub)**: [OpenMacAnalysis-macOS-arm64.zip](https://github.com/darkernoise/OpenMacAnalysis/raw/main/dist/OpenMacAnalysis-macOS-arm64.zip)
+- **GitHub Releases**: [v1.0.0 Release Page](https://github.com/darkernoise/OpenMacAnalysis/releases/tag/v1.0.0)
+- **Direct Download (GitHub)**: [OpenMacAnalysis-macOS-arm64.zip](https://github.com/darkernoise/OpenMacAnalysis/releases/download/v1.0.0/OpenMacAnalysis-macOS-arm64.zip)
 - **Repository Package Folder**: [`dist/`](dist/) ([`OpenMacAnalysis-macOS-arm64.zip`](dist/OpenMacAnalysis-macOS-arm64.zip) · [`OpenMacAnalysis.app`](dist/OpenMacAnalysis.app))
 
 ### Install Steps
 
-1. Download **[OpenMacAnalysis-macOS-arm64.zip](https://github.com/darkernoise/OpenMacAnalysis/raw/main/dist/OpenMacAnalysis-macOS-arm64.zip)**.
+1. Download **[OpenMacAnalysis-macOS-arm64.zip](https://github.com/darkernoise/OpenMacAnalysis/releases/download/v1.0.0/OpenMacAnalysis-macOS-arm64.zip)** from the [v1.0.0 GitHub Release](https://github.com/darkernoise/OpenMacAnalysis/releases/tag/v1.0.0).
 2. Double-click the `.zip` archive in Finder to extract **`OpenMacAnalysis.app`**.
 3. Drag **`OpenMacAnalysis.app`** into your **`/Applications`** folder.
 4. Launch **OpenMacAnalysis**. Because this open-source build is not notarized with an Apple Developer ID, on first launch **Control-click** `OpenMacAnalysis.app` → **Open** (or run `xattr -dr com.apple.quarantine /Applications/OpenMacAnalysis.app` in Terminal).
@@ -72,9 +73,10 @@ Download the pre-built native Apple Silicon (`arm64`, macOS 13+) installation pa
   - **Route Display**: Filterable IPv4/IPv6 kernel routing table (`/usr/sbin/netstat -rn`) plus live streaming `/usr/sbin/traceroute`
   - **Whois**: Domain & IP `/usr/bin/whois` lookups with extracted registration highlights and live output filtering
   - **Network Speed Test**: Native macOS `/usr/bin/networkQuality` test with visual Download Mbps, Upload Mbps, Responsiveness (RPM), and Idle/Loaded Latency gauges, automatic CSV history logging (`~/Library/Application Support/OpenMacAnalysis/speed_test_history.csv`), and historical Download & Upload comparison graphs
-- **About**
+- **About & Auto Update Check**
   - Space-age diagnostic artwork showcase (`about_banner.png` & holographic app emblem) with custom HUD corner brackets and glowing ECG telemetry pulse divider
-  - Application name, Cargo version (`v0.1.0`), platform summary, clickable GitHub repository link with clipboard copy helper, and full scrollable Apache License 2.0 viewer
+  - Application name, Cargo version (`v1.0.0`), platform summary, clickable GitHub repository link with clipboard copy helper, and full scrollable Apache License 2.0 viewer
+  - Background update-checker thread (`github-update-checker`) automatically compares the running version against GitHub Releases on launch (and on demand via **Check Updates**) without blocking the UI
 - **Privacy Redaction Mode**
   - Launch with `--redact` to safely share live views or bug reports with serial numbers, hardware UUIDs, hostnames, IP/MAC addresses, Wi-Fi SSIDs, and local usernames masked.
 
@@ -84,6 +86,7 @@ Download the pre-built native Apple Silicon (`arm64`, macOS 13+) installation pa
 - `build.rs` — Links native macOS frameworks (`IOKit`, `CoreFoundation`, `CoreWLAN`, `Foundation`, `objc`).
 - `scripts/bundle_app.sh` — Builds an optimized Apple Silicon release binary and bundles `dist/OpenMacAnalysis.app`.
 - `src/main.rs` — Application entry point, CLI flags (`--redact`, `--capture-screenshots`), and native macOS window viewport setup.
+- `src/updater.rs` — Dedicated background OS thread checking GitHub Releases (`darkernoise/OpenMacAnalysis`) for newer semantic versions.
 - `src/metrics/` — Native macOS telemetry collectors (`cpu`, `gpu`, `memory`, `disk`, `sysinfo`, `network`, `processes`, `tools`, `redact`, and `iokit` FFI helpers).
 - `src/ui/` — Dashboard UI shell (`mod`), dark theme (`theme`), reusable charts & core tiles (`widgets`), System Information tab (`sysinfo_view`), Network tab (`network_view`), Processes tab (`processes_view`), Tools tab (`tools_view`), and About tab (`about_view`).
 - `dist/` — Pre-built native Apple Silicon bundle (`OpenMacAnalysis.app`) and downloadable installation archive (`OpenMacAnalysis-macOS-arm64.zip`).

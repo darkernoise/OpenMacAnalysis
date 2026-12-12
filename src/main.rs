@@ -30,6 +30,7 @@
 
 mod metrics;
 mod ui;
+mod updater;
 
 use std::io::Cursor;
 use std::path::PathBuf;

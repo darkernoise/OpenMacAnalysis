@@ -49,6 +49,7 @@ use crate::metrics::{
     DEFAULT_HISTORY_LEN, SystemSnapshot, TelemetryEngine, format_disk_bytes, format_ram_bytes,
     format_throughput,
 };
+use crate::updater::{GITHUB_RELEASES_WEB_URL, UpdateStatus, spawn_update_check};
 use about_view::{AboutViewState, render_about_tab};
 use network_view::{NetworkViewState, render_network_tab};
 use processes_view::{ProcessesViewState, render_processes_tab};
@@ -202,6 +203,10 @@ pub struct OpenMacApp {
     tools_state: ToolsViewState,
     /// Persistent cached artwork textures and clipboard feedback state for the About tab.
     about_state: AboutViewState,
+    /// Latest application version check status received from the background GitHub updater thread.
+    update_status: UpdateStatus,
+    /// Receiver channel for an in-flight background GitHub release check thread.
+    update_rx: Option<Receiver<UpdateStatus>>,
     /// Active automated screenshot capture state machine when launched with `--capture-screenshots`.
     capture_queue: Option<CaptureQueue>,
     /// Guard ensuring `apply_theme` is invoked once on the first `update` pass.
@@ -217,12 +222,12 @@ impl OpenMacApp {
     /// pauses live updates, and initializes the screenshot capture state machine.
     ///
     /// # Parameters
-    /// - `_cc`: `eframe` window and graphics creation context (unused).
+    /// - `cc`: `eframe` window and graphics creation context (its `egui_ctx` wakes the UI when background threads finish).
     /// - `cfg`: Launch-time redaction and optional automated screenshot configuration.
     ///
     /// # Returns
     /// A fully initialized [`OpenMacApp`] ready for the `eframe` event loop.
-    pub fn new(_cc: &eframe::CreationContext<'_>, cfg: LaunchConfig) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: LaunchConfig) -> Self {
         let mut engine = TelemetryEngine::new(DEFAULT_HISTORY_LEN);
         let mut process_collector = ProcessCollector::new();
         let mut snapshot = engine.sample();
@@ -285,6 +290,21 @@ impl OpenMacApp {
             redact_system_snapshot(&mut snapshot);
         }
 
+        // Kick off a background thread to check for newer releases against GitHub on launch
+        // (skipped in deterministic offline `--capture-screenshots` mode).
+        let (update_status, update_rx) = if capture_queue.is_some() {
+            (
+                UpdateStatus::UpToDate {
+                    latest_version: format!("v{}", env!("CARGO_PKG_VERSION")),
+                    release_url: GITHUB_RELEASES_WEB_URL.to_string(),
+                },
+                None,
+            )
+        } else {
+            let rx = spawn_update_check(env!("CARGO_PKG_VERSION"), cc.egui_ctx.clone());
+            (UpdateStatus::Checking, Some(rx))
+        };
+
         Self {
             engine,
             snapshot,
@@ -302,6 +322,8 @@ impl OpenMacApp {
             processes_state,
             tools_state,
             about_state: AboutViewState::default(),
+            update_status,
+            update_rx,
             capture_queue,
             theme_initialized: false,
         }
@@ -347,6 +369,44 @@ impl OpenMacApp {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.sysinfo_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    /// Launches a dedicated background thread to check GitHub Releases for a newer application version.
+    ///
+    /// No-ops if a version check is already in flight (`self.update_rx.is_some()`).
+    ///
+    /// # Parameters
+    /// - `self`: Mutable application state storing the resulting status and channel receiver.
+    /// - `ctx`: Global `egui` context cloned into the worker thread to trigger a repaint on completion.
+    fn trigger_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        self.update_rx = Some(spawn_update_check(env!("CARGO_PKG_VERSION"), ctx.clone()));
+    }
+
+    /// Non-blockingly polls the background GitHub update-checker thread channel.
+    ///
+    /// # Parameters
+    /// - `self`: Mutable application state updated with the terminal [`UpdateStatus`] once ready.
+    fn poll_update_check(&mut self) {
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(status) => {
+                    self.update_status = status;
+                    self.update_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_rx = None;
+                    if matches!(self.update_status, UpdateStatus::Checking) {
+                        self.update_status =
+                            UpdateStatus::Error("Update checker thread terminated unexpectedly".to_string());
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -433,6 +493,29 @@ impl OpenMacApp {
                                     .color(TEXT_SECONDARY),
                             );
                         });
+
+                    // Surface an unobtrusive update badge in the header when GitHub reports a newer release.
+                    if let UpdateStatus::UpdateAvailable { latest_version, .. } =
+                        &self.update_status
+                    {
+                        ui.add_space(4.0);
+                        let badge = egui::Button::new(
+                            egui::RichText::new(format!("Update {latest_version}"))
+                                .size(11.0)
+                                .strong()
+                                .color(ACCENT_AMBER),
+                        )
+                        .fill(with_alpha(ACCENT_AMBER, 28))
+                        .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_AMBER, 150)))
+                        .corner_radius(CornerRadius::same(7));
+                        if ui
+                            .add(badge)
+                            .on_hover_text("A newer OpenMacAnalysis release is available on GitHub")
+                            .clicked()
+                        {
+                            self.active_section = ToolSection::About;
+                        }
+                    }
 
                     // Right-aligned live controls: Pause/Live toggle and refresh interval presets.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1232,6 +1315,7 @@ impl eframe::App for OpenMacApp {
         self.step_screenshot_capture(ctx);
         self.maybe_refresh(ctx);
         self.poll_sysinfo();
+        self.poll_update_check();
 
         // Persistent top chrome: hardware summary header + six-tab navigation strip.
         egui::TopBottomPanel::top("header_panel")
@@ -1314,7 +1398,14 @@ impl eframe::App for OpenMacApp {
                                 render_tools_tab(ui, ctx, self.redact, &mut self.tools_state);
                             }
                             ToolSection::About => {
-                                render_about_tab(ui, ctx, &mut self.about_state);
+                                if render_about_tab(
+                                    ui,
+                                    ctx,
+                                    &self.update_status,
+                                    &mut self.about_state,
+                                ) {
+                                    self.trigger_update_check(ctx);
+                                }
                             }
                         }
                     });

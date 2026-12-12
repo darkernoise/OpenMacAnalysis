@@ -33,6 +33,7 @@ use crate::ui::theme::{
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG, with_alpha,
 };
 use crate::ui::widgets::draw_pill;
+use crate::updater::UpdateStatus;
 
 /// Embedded 960x540 diagnostic bay artwork displayed in the About hero showcase.
 const ABOUT_BANNER_PNG: &[u8] = include_bytes!("../../assets/about_banner.png");
@@ -159,14 +160,23 @@ fn decode_png_to_color_image(bytes: &[u8]) -> Option<ColorImage> {
 }
 
 /// Renders the complete About tab: space-age diagnostic hero card with app
-/// metadata, version, and GitHub repository panel, a glowing ECG telemetry pulse
-/// divider, and the framed Apache 2.0 License card.
+/// metadata, version, GitHub repository panel, live GitHub release update status,
+/// a glowing ECG telemetry pulse divider, and the framed Apache 2.0 License card.
 ///
 /// # Parameters
 /// - `ui`: Target `egui` layout region inside the central scroll viewport.
 /// - `ctx`: Global `egui` context used for texture uploads, clipboard writes, and URL launches.
+/// - `update_status`: Latest result from the background GitHub release update-checker thread.
 /// - `state`: Persistent [`AboutViewState`] caching GPU textures and copy feedback.
-pub fn render_about_tab(ui: &mut Ui, ctx: &egui::Context, state: &mut AboutViewState) {
+///
+/// # Returns
+/// `true` if the user clicked **Check Updates** to launch a new background check thread.
+pub fn render_about_tab(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    update_status: &UpdateStatus,
+    state: &mut AboutViewState,
+) -> bool {
     state.ensure_textures(ctx);
 
     // Keep repainting briefly while a "Copied!" button confirmation is counting down.
@@ -178,24 +188,37 @@ pub fn render_about_tab(ui: &mut Ui, ctx: &egui::Context, state: &mut AboutViewS
 
     ui.spacing_mut().item_spacing.y = 12.0;
 
-    // 1. Hero card: embedded space-age artwork + app name, version, and GitHub repository.
-    render_hero_identity_card(ui, ctx, state);
+    // 1. Hero card: embedded space-age artwork + app name, version, GitHub repository & update checker.
+    let check_updates_clicked = render_hero_identity_card(ui, ctx, update_status, state);
 
     // 2. Futuristic ECG telemetry heartbeat & circuit-trace divider.
     draw_ecg_telemetry_divider(ui, 34.0);
 
     // 3. Framed open-source License card with Apache 2.0 summary and full scrollable text.
     render_license_card(ui, ctx, state);
+
+    check_updates_clicked
 }
 
 /// Renders the top hero card pairing the diagnostic bay banner artwork and glowing
-/// icon emblem with the application name, version, platform metadata, and GitHub library.
+/// icon emblem with the application name, version, platform metadata, GitHub library,
+/// and background update-check status.
 ///
 /// # Parameters
 /// - `ui`: Target `egui` layout region.
 /// - `ctx`: Global `egui` context for opening external links and copying text.
+/// - `update_status`: Latest [`UpdateStatus`] reported by the background updater thread.
 /// - `state`: Mutable [`AboutViewState`] providing cached artwork textures and copy feedback.
-fn render_hero_identity_card(ui: &mut Ui, ctx: &egui::Context, state: &mut AboutViewState) {
+///
+/// # Returns
+/// `true` when the user triggers a manual update check.
+fn render_hero_identity_card(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    update_status: &UpdateStatus,
+    state: &mut AboutViewState,
+) -> bool {
+    let mut check_clicked = false;
     let inner = egui::Frame::NONE
         .fill(CARD_BG)
         .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_CYAN, 70)))
@@ -212,13 +235,14 @@ fn render_hero_identity_card(ui: &mut Ui, ctx: &egui::Context, state: &mut About
                         render_banner_showcase(ui, state.banner_tex.as_ref());
                     });
                     cols[1].vertical(|ui| {
-                        render_app_and_github_column(ui, ctx, state);
+                        check_clicked =
+                            render_app_and_github_column(ui, ctx, update_status, state);
                     });
                 });
             } else {
                 render_banner_showcase(ui, state.banner_tex.as_ref());
                 ui.add_space(12.0);
-                render_app_and_github_column(ui, ctx, state);
+                check_clicked = render_app_and_github_column(ui, ctx, update_status, state);
             }
         });
 
@@ -226,6 +250,8 @@ fn render_hero_identity_card(ui: &mut Ui, ctx: &egui::Context, state: &mut About
     let painter = ui.painter();
     paint_circuit_corner_accents(painter, inner.response.rect, ACCENT_CYAN, ACCENT_EMERALD);
     paint_hud_corners(painter, inner.response.rect, ACCENT_CYAN, ACCENT_EMERALD);
+
+    check_clicked
 }
 
 /// Renders the diagnostic bay hero artwork inside a sleek HUD viewport frame
@@ -315,13 +341,24 @@ fn render_banner_showcase(ui: &mut Ui, banner_tex: Option<&egui::TextureHandle>)
 }
 
 /// Renders the right-hand identity column containing the glowing app emblem,
-/// title, version badges, metadata table, GitHub repository panel, and tech stack pills.
+/// title, version badges, metadata table, GitHub repository & update-check panel,
+/// and tech stack pills.
 ///
 /// # Parameters
 /// - `ui`: Target `egui` layout region.
 /// - `ctx`: Global `egui` context for URL launch and clipboard copy actions.
+/// - `update_status`: Latest [`UpdateStatus`] reported by the background updater thread.
 /// - `state`: Mutable [`AboutViewState`] supplying the icon texture and copy state.
-fn render_app_and_github_column(ui: &mut Ui, ctx: &egui::Context, state: &mut AboutViewState) {
+///
+/// # Returns
+/// `true` if the user clicked **Check Updates** to start a new background check.
+fn render_app_and_github_column(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    update_status: &UpdateStatus,
+    state: &mut AboutViewState,
+) -> bool {
+    let mut check_updates_clicked = false;
     ui.add_space(2.0);
 
     // Top emblem + title + version header block.
@@ -456,6 +493,13 @@ fn render_app_and_github_column(ui: &mut Ui, ctx: &egui::Context, state: &mut Ab
                     .color(ACCENT_CYAN),
                 APP_REPOSITORY,
             );
+
+            ui.add_space(7.0);
+            ui.separator();
+            ui.add_space(5.0);
+
+            // Live GitHub release version update status + on-demand background check trigger.
+            check_updates_clicked = render_update_status_row(ui, ctx, update_status);
         });
 
     // Subtle left-edge neon accent bar on the GitHub box.
@@ -483,6 +527,154 @@ fn render_app_and_github_column(ui: &mut Ui, ctx: &egui::Context, state: &mut Ab
             draw_compact_tag(ui, label, color);
         }
     });
+
+    check_updates_clicked
+}
+
+/// Renders the live GitHub update-checker status indicator and manual **Check Updates** button.
+///
+/// Displays the latest result delivered by the background `github-update-checker` thread
+/// (checking spinner text, up-to-date badge, downloadable update notice, or error tooltip).
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region inside the GitHub repository box.
+/// - `ctx`: Global `egui` context used when opening release or download links.
+/// - `status`: Current [`UpdateStatus`] stored on the root application state.
+///
+/// # Returns
+/// `true` when the user clicks **Check Updates** to spawn a fresh background check thread.
+fn render_update_status_row(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    status: &UpdateStatus,
+) -> bool {
+    let mut check_clicked = false;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(7.0, 4.0);
+
+        match status {
+            UpdateStatus::Checking => {
+                draw_status_dot(ui, ACCENT_CYAN);
+                ui.label(
+                    egui::RichText::new("Checking GitHub releases in background...")
+                        .size(11.0)
+                        .monospace()
+                        .color(ACCENT_CYAN),
+                );
+            }
+            UpdateStatus::UpToDate {
+                latest_version,
+                release_url,
+            } => {
+                draw_status_dot(ui, ACCENT_EMERALD);
+                ui.label(
+                    egui::RichText::new("Up to date")
+                        .size(11.5)
+                        .strong()
+                        .color(ACCENT_EMERALD),
+                );
+                ui.hyperlink_to(
+                    egui::RichText::new(format!("Latest GitHub release: {latest_version}"))
+                        .size(11.0)
+                        .monospace()
+                        .color(TEXT_SECONDARY),
+                    release_url,
+                );
+            }
+            UpdateStatus::UpdateAvailable {
+                latest_version,
+                release_name,
+                release_url,
+                download_url,
+                published_date,
+                ..
+            } => {
+                draw_status_dot(ui, ACCENT_AMBER);
+                let date_suffix = published_date
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                ui.label(
+                    egui::RichText::new(format!("Update available: {latest_version}{date_suffix}"))
+                        .size(11.5)
+                        .strong()
+                        .color(ACCENT_AMBER),
+                )
+                .on_hover_text(release_name);
+
+                let target_url = download_url.as_deref().unwrap_or(release_url.as_str());
+                let dl_btn = egui::Button::new(
+                    egui::RichText::new("Download")
+                        .size(10.5)
+                        .strong()
+                        .color(ACCENT_EMERALD),
+                )
+                .fill(with_alpha(ACCENT_EMERALD, 30))
+                .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_EMERALD, 140)))
+                .corner_radius(CornerRadius::same(6));
+                if ui.add(dl_btn).clicked() {
+                    ctx.open_url(egui::OpenUrl::new_tab(target_url));
+                }
+
+                let notes_btn = egui::Button::new(
+                    egui::RichText::new("Release Notes")
+                        .size(10.5)
+                        .color(ACCENT_CYAN),
+                )
+                .fill(with_alpha(ACCENT_CYAN, 22))
+                .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_CYAN, 110)))
+                .corner_radius(CornerRadius::same(6));
+                if ui.add(notes_btn).clicked() {
+                    ctx.open_url(egui::OpenUrl::new_tab(release_url));
+                }
+            }
+            UpdateStatus::Error(err) => {
+                draw_status_dot(ui, ACCENT_AMBER);
+                ui.label(
+                    egui::RichText::new("Update check unavailable")
+                        .size(11.0)
+                        .color(ACCENT_AMBER),
+                )
+                .on_hover_text(err);
+            }
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let is_checking = matches!(status, UpdateStatus::Checking);
+            let label = if is_checking {
+                "Checking..."
+            } else {
+                "Check Updates"
+            };
+            let btn = egui::Button::new(
+                egui::RichText::new(label)
+                    .size(10.5)
+                    .strong()
+                    .color(if is_checking { TEXT_MUTED } else { TEXT_PRIMARY }),
+            )
+            .fill(CARD_BG)
+            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+            .corner_radius(CornerRadius::same(6));
+            if ui.add_enabled(!is_checking, btn).clicked() {
+                check_clicked = true;
+            }
+        });
+    });
+
+    check_clicked
+}
+
+/// Paints a small glowing indicator circle for inline status rows without relying on Unicode glyphs.
+///
+/// # Parameters
+/// - `ui`: Target `egui` layout region.
+/// - `color`: Accent color for the status dot and soft halo.
+fn draw_status_dot(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    let p = ui.painter();
+    p.circle_filled(rect.center(), 4.6, with_alpha(color, 45));
+    p.circle_filled(rect.center(), 2.6, color);
 }
 
 /// Renders one key/value specification row inside the About metadata grid.
