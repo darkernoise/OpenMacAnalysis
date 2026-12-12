@@ -10,18 +10,15 @@ Native Apple Silicon (`arm64`) macOS system analysis and utility suite written i
 
 ## Download & Installation (macOS Apple Silicon)
 
-Download the pre-built native Apple Silicon (`arm64`, macOS 13+) installation package directly from the repository:
+Download the pre-built native Apple Silicon (`arm64`, macOS 13+) **`.dmg` installer** or **`.zip` archive** from the GitHub Releases page:
 
-- **GitHub Releases**: [v1.0.0 Release Page](https://github.com/darkernoise/OpenMacAnalysis/releases/tag/v1.0.0)
-- **Direct Download (GitHub)**: [OpenMacAnalysis-macOS-arm64.zip](https://github.com/darkernoise/OpenMacAnalysis/releases/download/v1.0.0/OpenMacAnalysis-macOS-arm64.zip)
-- **Repository Package Folder**: [`dist/`](dist/) ([`OpenMacAnalysis-macOS-arm64.zip`](dist/OpenMacAnalysis-macOS-arm64.zip) · [`OpenMacAnalysis.app`](dist/OpenMacAnalysis.app))
+- **Download Latest Release**: [OpenMacAnalysis GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases)
 
 ### Install Steps
 
-1. Download **[OpenMacAnalysis-macOS-arm64.zip](https://github.com/darkernoise/OpenMacAnalysis/releases/download/v1.0.0/OpenMacAnalysis-macOS-arm64.zip)** from the [v1.0.0 GitHub Release](https://github.com/darkernoise/OpenMacAnalysis/releases/tag/v1.0.0).
-2. Double-click the `.zip` archive in Finder to extract **`OpenMacAnalysis.app`**.
-3. Drag **`OpenMacAnalysis.app`** into your **`/Applications`** folder.
-4. Launch **OpenMacAnalysis**. Because this open-source build is not notarized with an Apple Developer ID, on first launch **Control-click** `OpenMacAnalysis.app` → **Open** (or run `xattr -dr com.apple.quarantine /Applications/OpenMacAnalysis.app` in Terminal).
+1. Open the **[GitHub Releases](https://github.com/darkernoise/OpenMacAnalysis/releases)** page and download **`OpenMacAnalysis-macOS-arm64.dmg`** (or **`OpenMacAnalysis-macOS-arm64.zip`**) under **Assets**.
+2. Open **`OpenMacAnalysis-macOS-arm64.dmg`** and drag **`OpenMacAnalysis.app`** into the **`Applications`** folder (or extract the `.zip` archive and move `OpenMacAnalysis.app` to `/Applications`).
+3. Launch **OpenMacAnalysis**. Because this open-source build is not notarized with an Apple Developer ID, on first launch **Control-click** `OpenMacAnalysis.app` → **Open** (or run `xattr -dr com.apple.quarantine /Applications/OpenMacAnalysis.app` in Terminal).
 
 ## Screenshots
 
@@ -84,12 +81,12 @@ Download the pre-built native Apple Silicon (`arm64`, macOS 13+) installation pa
 
 - `assets/` — Custom futuristic app icon (`AppIcon.icns`, `icon.png`, `icon_macos.png`, `window_icon.png`) and diagnostic bay artwork (`banner.png`, `about_banner.png`).
 - `build.rs` — Links native macOS frameworks (`IOKit`, `CoreFoundation`, `CoreWLAN`, `Foundation`, `objc`).
-- `scripts/bundle_app.sh` — Builds an optimized Apple Silicon release binary and bundles `dist/OpenMacAnalysis.app`.
+- `scripts/bundle_app.sh` — Builds an optimized Apple Silicon release binary and packages `dist/OpenMacAnalysis.app`, `dist/OpenMacAnalysis-macOS-arm64.zip`, and `dist/OpenMacAnalysis-macOS-arm64.dmg`.
 - `src/main.rs` — Application entry point, CLI flags (`--redact`, `--capture-screenshots`), and native macOS window viewport setup.
 - `src/updater.rs` — Dedicated background OS thread checking GitHub Releases (`darkernoise/OpenMacAnalysis`) for newer semantic versions.
 - `src/metrics/` — Native macOS telemetry collectors (`cpu`, `gpu`, `memory`, `disk`, `sysinfo`, `network`, `processes`, `tools`, `redact`, and `iokit` FFI helpers).
 - `src/ui/` — Dashboard UI shell (`mod`), dark theme (`theme`), reusable charts & core tiles (`widgets`), System Information tab (`sysinfo_view`), Network tab (`network_view`), Processes tab (`processes_view`), Tools tab (`tools_view`), and About tab (`about_view`).
-- `dist/` — Pre-built native Apple Silicon bundle (`OpenMacAnalysis.app`) and downloadable installation archive (`OpenMacAnalysis-macOS-arm64.zip`).
+- `dist/` — Pre-built native Apple Silicon bundle (`OpenMacAnalysis.app`), `.dmg` installer (`OpenMacAnalysis-macOS-arm64.dmg`), and `.zip` archive (`OpenMacAnalysis-macOS-arm64.zip`).
 - `docs/screenshots/` — Redacted screenshots of all six application tabs.
 
 ## Build & Run

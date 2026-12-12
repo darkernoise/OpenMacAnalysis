@@ -16,8 +16,8 @@
 # limitations under the License.
 #
 # bundle_app.sh — Compiles an optimized native Apple Silicon release binary of
-# OpenMacAnalysis and packages it into a Retina-enabled macOS `.app` bundle at
-# `dist/OpenMacAnalysis.app`.
+# OpenMacAnalysis and packages it into a Retina-enabled macOS `.app` bundle,
+# `.zip` archive, and drag-to-Applications `.dmg` disk image in `dist/`.
 
 set -euo pipefail
 
@@ -25,6 +25,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="OpenMacAnalysis"
 APP_DIR="$ROOT_DIR/dist/${APP_NAME}.app"
 ZIP_PATH="$ROOT_DIR/dist/${APP_NAME}-macOS-arm64.zip"
+DMG_PATH="$ROOT_DIR/dist/${APP_NAME}-macOS-arm64.dmg"
+DMG_STAGE="$ROOT_DIR/dist/.dmg-stage"
 BIN_NAME="open-mac-analysis"
 APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
 APP_VERSION="${APP_VERSION:-1.0.0}"
@@ -79,5 +81,18 @@ EOF
 rm -f "$ZIP_PATH"
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
 
+rm -rf "$DMG_STAGE" "$DMG_PATH"
+mkdir -p "$DMG_STAGE"
+cp -R "$APP_DIR" "$DMG_STAGE/"
+ln -s /Applications "$DMG_STAGE/Applications"
+hdiutil create \
+    -volname "$APP_NAME" \
+    -srcfolder "$DMG_STAGE" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH"
+rm -rf "$DMG_STAGE"
+
 echo "Bundled native Apple Silicon app at: $APP_DIR"
-echo "Packaged macOS installation archive at: $ZIP_PATH"
+echo "Packaged macOS zip archive at: $ZIP_PATH"
+echo "Packaged macOS DMG installer at: $DMG_PATH"
