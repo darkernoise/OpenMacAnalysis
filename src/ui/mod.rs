@@ -17,11 +17,13 @@
 //! Main application shell, tab strip navigation, and System Usage dashboard view.
 //!
 //! Coordinates the top hardware header bar, refresh/pause sampling controls,
-//! the five-tab navigation strip (`System Usage`, `System Information`,
-//! `Network`, `Processes`, and `Tools`), asynchronous background scanning for
-//! IOKit device trees, automated screenshot capture, and the primary graphical
-//! dashboard cards (CPU Cores, Graphics Cores, Memory Usage, and Disk Usage & I/O).
+//! the six-tab navigation strip (`System Usage`, `System Information`,
+//! `Network`, `Processes`, `Tools`, and `About`), asynchronous background
+//! scanning for IOKit device trees, automated screenshot capture, and the
+//! primary graphical dashboard cards (CPU Cores, Graphics Cores, Memory Usage,
+//! and Disk Usage & I/O).
 
+pub mod about_view;
 pub mod network_view;
 pub mod processes_view;
 pub mod sysinfo_view;
@@ -47,6 +49,7 @@ use crate::metrics::{
     DEFAULT_HISTORY_LEN, SystemSnapshot, TelemetryEngine, format_disk_bytes, format_ram_bytes,
     format_throughput,
 };
+use about_view::{AboutViewState, render_about_tab};
 use network_view::{NetworkViewState, render_network_tab};
 use processes_view::{ProcessesViewState, render_processes_tab};
 use sysinfo_view::{SysInfoViewState, render_sysinfo_tab};
@@ -74,6 +77,8 @@ pub enum ToolSection {
     Processes,
     /// Built-in network diagnostic tools (Ping, DNS Query, Route Display, Whois, Speed Test).
     Tools,
+    /// Application identity, version, GitHub repository, Apache 2.0 license, and futuristic artwork.
+    About,
 }
 
 impl ToolSection {
@@ -91,6 +96,7 @@ impl ToolSection {
             ToolSection::Network => "Network",
             ToolSection::Processes => "Processes",
             ToolSection::Tools => "Tools",
+            ToolSection::About => "About",
         }
     }
 }
@@ -194,6 +200,8 @@ pub struct OpenMacApp {
     processes_state: ProcessesViewState,
     /// Persistent sub-tool inputs, background jobs, and console buffers for the Tools tab.
     tools_state: ToolsViewState,
+    /// Persistent cached artwork textures and clipboard feedback state for the About tab.
+    about_state: AboutViewState,
     /// Active automated screenshot capture state machine when launched with `--capture-screenshots`.
     capture_queue: Option<CaptureQueue>,
     /// Guard ensuring `apply_theme` is invoked once on the first `update` pass.
@@ -267,6 +275,7 @@ impl OpenMacApp {
                     (ToolSection::Processes, "04-processes.png"),
                     (ToolSection::Tools, "05-tools.png"),
                     (ToolSection::Tools, "06-speed-test.png"),
+                    (ToolSection::About, "07-about.png"),
                 ],
                 current_idx: 0,
                 settle_frames: 6,
@@ -292,6 +301,7 @@ impl OpenMacApp {
             process_snapshot,
             processes_state,
             tools_state,
+            about_state: AboutViewState::default(),
             capture_queue,
             theme_initialized: false,
         }
@@ -477,7 +487,7 @@ impl OpenMacApp {
             });
     }
 
-    /// Renders the horizontal five-tab navigation strip and triggers lazy data loads on tab switch.
+    /// Renders the horizontal six-tab navigation strip and triggers lazy data loads on tab switch.
     ///
     /// # Parameters
     /// - `self`: Mutable application state updated with the newly selected `active_section`.
@@ -499,6 +509,7 @@ impl OpenMacApp {
                         ToolSection::Network,
                         ToolSection::Processes,
                         ToolSection::Tools,
+                        ToolSection::About,
                     ] {
                         let active = self.active_section == tab;
                         let fill = if active {
@@ -520,7 +531,7 @@ impl OpenMacApp {
                         .fill(fill)
                         .stroke(stroke)
                         .corner_radius(CornerRadius::same(7))
-                        .min_size(Vec2::new(136.0, 28.0));
+                        .min_size(Vec2::new(116.0, 28.0));
 
                         if ui.add(btn).clicked() {
                             self.active_section = tab;
@@ -1222,7 +1233,7 @@ impl eframe::App for OpenMacApp {
         self.maybe_refresh(ctx);
         self.poll_sysinfo();
 
-        // Persistent top chrome: hardware summary header + five-tab navigation strip.
+        // Persistent top chrome: hardware summary header + six-tab navigation strip.
         egui::TopBottomPanel::top("header_panel")
             .frame(egui::Frame::NONE.fill(theme::BG_BASE))
             .show(ctx, |ui| {
@@ -1301,6 +1312,9 @@ impl eframe::App for OpenMacApp {
                             }
                             ToolSection::Tools => {
                                 render_tools_tab(ui, ctx, self.redact, &mut self.tools_state);
+                            }
+                            ToolSection::About => {
+                                render_about_tab(ui, ctx, &mut self.about_state);
                             }
                         }
                     });

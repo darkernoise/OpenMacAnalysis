@@ -1,3 +1,9 @@
+![OpenMacAnalysis Hero Banner](assets/banner.png)
+
+<p align="center">
+  <img src="assets/icon_macos.png" alt="OpenMacAnalysis App Icon" width="128" />
+</p>
+
 # OpenMacAnalysis
 
 Native Apple Silicon (`arm64`) macOS system analysis and utility suite written in Rust with `eframe`/`egui` (`wgpu` Metal renderer) and direct macOS `Mach`, `sysctl`, `IOKit`, `CoreWLAN`, `libproc`, and BSD `getifaddrs` telemetry.
@@ -38,6 +44,9 @@ Download the pre-built native Apple Silicon (`arm64`, macOS 13+) installation pa
 ### 6. Tools — Native Speed Test & Historical CSV Download/Upload Comparison
 ![Speed Test and Historical Comparison](docs/screenshots/06-speed-test.png)
 
+### 7. About — Version, GitHub Repository, Apache 2.0 License & Artwork
+![About Page](docs/screenshots/07-about.png)
+
 ## Features
 
 - **System Usage**
@@ -63,18 +72,22 @@ Download the pre-built native Apple Silicon (`arm64`, macOS 13+) installation pa
   - **Route Display**: Filterable IPv4/IPv6 kernel routing table (`/usr/sbin/netstat -rn`) plus live streaming `/usr/sbin/traceroute`
   - **Whois**: Domain & IP `/usr/bin/whois` lookups with extracted registration highlights and live output filtering
   - **Network Speed Test**: Native macOS `/usr/bin/networkQuality` test with visual Download Mbps, Upload Mbps, Responsiveness (RPM), and Idle/Loaded Latency gauges, automatic CSV history logging (`~/Library/Application Support/OpenMacAnalysis/speed_test_history.csv`), and historical Download & Upload comparison graphs
+- **About**
+  - Space-age diagnostic artwork showcase (`about_banner.png` & holographic app emblem) with custom HUD corner brackets and glowing ECG telemetry pulse divider
+  - Application name, Cargo version (`v0.1.0`), platform summary, clickable GitHub repository link with clipboard copy helper, and full scrollable Apache License 2.0 viewer
 - **Privacy Redaction Mode**
   - Launch with `--redact` to safely share live views or bug reports with serial numbers, hardware UUIDs, hostnames, IP/MAC addresses, Wi-Fi SSIDs, and local usernames masked.
 
 ## Project Structure
 
+- `assets/` — Custom futuristic app icon (`AppIcon.icns`, `icon.png`, `icon_macos.png`, `window_icon.png`) and diagnostic bay artwork (`banner.png`, `about_banner.png`).
 - `build.rs` — Links native macOS frameworks (`IOKit`, `CoreFoundation`, `CoreWLAN`, `Foundation`, `objc`).
 - `scripts/bundle_app.sh` — Builds an optimized Apple Silicon release binary and bundles `dist/OpenMacAnalysis.app`.
 - `src/main.rs` — Application entry point, CLI flags (`--redact`, `--capture-screenshots`), and native macOS window viewport setup.
 - `src/metrics/` — Native macOS telemetry collectors (`cpu`, `gpu`, `memory`, `disk`, `sysinfo`, `network`, `processes`, `tools`, `redact`, and `iokit` FFI helpers).
-- `src/ui/` — Dashboard UI shell (`mod`), dark theme (`theme`), reusable charts & core tiles (`widgets`), System Information tab (`sysinfo_view`), Network tab (`network_view`), Processes tab (`processes_view`), and Tools tab (`tools_view`).
+- `src/ui/` — Dashboard UI shell (`mod`), dark theme (`theme`), reusable charts & core tiles (`widgets`), System Information tab (`sysinfo_view`), Network tab (`network_view`), Processes tab (`processes_view`), Tools tab (`tools_view`), and About tab (`about_view`).
 - `dist/` — Pre-built native Apple Silicon bundle (`OpenMacAnalysis.app`) and downloadable installation archive (`OpenMacAnalysis-macOS-arm64.zip`).
-- `docs/screenshots/` — Redacted screenshots of all five application tabs.
+- `docs/screenshots/` — Redacted screenshots of all six application tabs.
 
 ## Build & Run
 

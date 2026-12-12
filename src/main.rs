@@ -17,36 +17,64 @@
 //! OpenMacAnalysis — Native Apple Silicon macOS telemetry and system analysis suite.
 //!
 //! Launches the `eframe`/`egui` (`wgpu` Metal-backed) desktop window and hands
-//! control to `ui::OpenMacApp`, which presents live System Usage, System
+//! control to [`ui::OpenMacApp`], which presents live System Usage, System
 //! Information (IOKit device and USB trees), Network (CoreWLAN & BSD
-//! interface), and Processes (dependency tree & diagnostics) views.
+//! interface), Processes (dependency tree & diagnostics), Tools (Ping, DNS
+//! Query, Route Display, Whois, Speed Test), and About views.
 //!
 //! Supports optional CLI flags:
 //! - `--redact`: Masks sensitive machine identifiers (serial numbers, UUIDs,
 //!   hostnames, IP/MAC addresses, Wi-Fi SSIDs, and local usernames).
 //! - `--capture-screenshots <dir>`: Captures redacted PNG screenshots of all
-//!   four tabs into `<dir>` and exits automatically.
+//!   tabs into `<dir>` and exits automatically.
 
-/// Native macOS telemetry collectors, snapshots, and privacy redaction helpers.
 mod metrics;
-/// Desktop user interface views, styling, and application state machine.
 mod ui;
 
+use std::io::Cursor;
 use std::path::PathBuf;
 
 use eframe::egui;
 
-/// Application entry point configuring CLI launch options and the native macOS desktop viewport.
+/// Embedded 256×256 RGBA PNG window/Dock icon so direct `cargo run` launches
+/// display the custom futuristic app icon alongside the `.app` bundle's `.icns`.
+const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/window_icon.png");
+
+/// Decodes [`WINDOW_ICON_PNG`] into an [`egui::IconData`] buffer for the native viewport.
 ///
 /// # Returns
+/// `Some(egui::IconData)` containing tightly packed 8-bit RGBA pixels on success,
+/// or `None` if decoding fails.
+fn load_window_icon() -> Option<egui::IconData> {
+    let mut decoder = png::Decoder::new(Cursor::new(WINDOW_ICON_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let rgba = buf[..info.buffer_size()].to_vec();
+    Some(egui::IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    })
+}
+
+/// Application entry point configuring the native macOS desktop viewport.
 ///
-/// Returns `Ok(())` when the native window event loop exits cleanly, or an
-/// `eframe::Error` if graphics/window initialization fails.
+/// Parses optional CLI flags (`--redact`, `--capture-screenshots <dir>`), builds a
+/// [`ui::LaunchConfig`], attaches the embedded window icon, and starts the `eframe`
+/// event loop with a `1240×980` default window (`720×620` minimum).
+///
+/// # Returns
+/// `Ok(())` when the native window closes cleanly, or an `eframe::Error` if GPU/window
+/// initialization fails.
 fn main() -> eframe::Result {
     let mut redact = false;
     let mut capture_dir: Option<PathBuf> = None;
 
-    // Parse optional CLI flags; automated screenshot capture always enables redaction.
+    // Parse optional CLI flags; `--capture-screenshots` implies `--redact` so
+    // generated documentation images never leak private host or network data.
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -66,16 +94,20 @@ fn main() -> eframe::Result {
         capture_dir,
     };
 
-    // Configure initial and minimum window dimensions in logical screen points.
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("OpenMacAnalysis")
+        .with_inner_size([1240.0, 980.0])
+        .with_min_inner_size([720.0, 620.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
+    // Configure native window geometry, icon, and title; default backend uses Metal via `wgpu`.
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("OpenMacAnalysis")
-            .with_inner_size([1240.0, 980.0])
-            .with_min_inner_size([720.0, 620.0]),
+        viewport,
         ..Default::default()
     };
 
-    // Hand off lifecycle and rendering control to the native eframe event loop.
     eframe::run_native(
         "OpenMacAnalysis",
         options,
